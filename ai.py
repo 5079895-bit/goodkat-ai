@@ -466,21 +466,83 @@ def split_components(user_text: str) -> list:
 def _explicit_amount(text: str):
     """Явно названное количество: «150 г», «250 мл», «300». Жирность («2,5») не в счёт."""
     low = (text or "").lower()
-    label = ("на 100" in low and "ккал" in low)
+    # у текста с этикеткой несколько «г» — это КБЖУ на 100 г, а не вес порции.
+    # Вес порции в таких случаях берём отдельно (см. calculate_from_label).
+    if "на 100" in low and "ккал" in low:
+        return None, None
     ml_all = list(re.finditer(r"(\d+(?:[.,]\d+)?)\s*(мл)\b", low))
     g_all = list(re.finditer(r"(\d+(?:[.,]\d+)?)\s*(г|гр|грамм\w*)\b", low))
     if ml_all:
-        m = ml_all[-1] if label else ml_all[0]
+        m = ml_all[0]
         return float(m.group(1).replace(",", ".")), "мл"
     if g_all:
-        # у этикетки «на 100 г» — первая цифра, а вес порции идёт последней
-        m = g_all[-1] if label and len(g_all) > 1 else g_all[0]
+        m = g_all[0]
         return float(m.group(1).replace(",", ".")), "г"
     # без единиц весом считаем только правдоподобное количество (не «2 яйца»)
     m = re.search(r"\b(\d{2,4})\b", low)
     if m and int(m.group(1)) >= 30:
         return float(m.group(1)), None
     return None, None
+
+
+def parse_label(text: str):
+    """Этикетка упаковки: КБЖУ на 100 г и вес упаковки, если он написан."""
+    low = (text or "").lower().replace("ё", "е").replace(",", ".")
+    if "100 г" not in low or "ккал" not in low:
+        return None
+
+    def num(pat):
+        m = re.search(pat, low)
+        return float(m.group(1)) if m else None
+
+    kcal = num(r"(\d+(?:\.\d+)?)\s*ккал")
+    if kcal is None:
+        return None
+    prot = num(r"бел\w*[^0-9]{0,14}(\d+(?:\.\d+)?)")
+    fat = num(r"жир\w*[^0-9]{0,14}(\d+(?:\.\d+)?)")
+    carb = num(r"углевод\w*[^0-9]{0,14}(\d+(?:\.\d+)?)")
+    mw = re.search(r"(?:масса|вес|нетто)[^0-9]{0,14}(\d+(?:\.\d+)?)\s*(кг|г|гр|грамм)", low)
+    weight = None
+    if mw:
+        weight = float(mw.group(1)) * (1000 if mw.group(2) == "кг" else 1)
+    return {"kcal": kcal, "protein": prot, "fat": fat, "carbs": carb, "weight": weight}
+
+
+def calculate_from_label(dish: str, label: dict, weight: float) -> dict:
+    """Считает строго по этикетке: КБЖУ на 100 г × вес порции / 100."""
+    k = float(weight) / 100.0
+    name = (dish or "Продукт").strip()
+    fat = label.get("fat")
+    if fat is not None and f"{fat:g}" not in name:
+        name = f"{name} {fat:g}%"
+    return {
+        "dish": name,
+        "weight": float(weight),
+        "calories": round(label["kcal"] * k, 1),
+        "protein": round((label.get("protein") or 0) * k, 1),
+        "fat": round((label.get("fat") or 0) * k, 1),
+        "carbs": round((label.get("carbs") or 0) * k, 1),
+        "sugar": 0, "bad_fat": 0, "salt": 0, "is_liquid": False, "ml": None,
+    }
+
+
+def filter_label_questions(questions: list, label: dict) -> list:
+    """Убирает вопросы, ответы на которые уже есть на этикетке."""
+    out = []
+    for q in (questions or []):
+        ql = str(q).lower()
+        if label.get("fat") is not None and ("жирност" in ql or ("жир" in ql and "скольк" in ql)):
+            continue
+        if label.get("carbs") is not None and "сахар" in ql:
+            continue
+        if label.get("weight") and _WEIGHT_Q.search(ql):
+            continue
+        out.append(q)
+    return out
+
+
+def is_weight_question(question: str) -> bool:
+    return bool(_WEIGHT_Q.search(str(question or "")))
 
 
 def calculate_nutrition(dish_name: str, details: str) -> dict:

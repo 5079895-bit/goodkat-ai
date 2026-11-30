@@ -1708,22 +1708,32 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
                 await message.answer("Хорошо, уточню по частям.")
                 await _handle_work(message, user_id, ask_text)
                 return
-            ai_res = await _ai(ai.get_questions_for_ai, ask_text)
-            dish = ai_res.get("dish", ask_text) or ask_text
+            desc_text = desc or ask_text
+            label = ai.parse_label(desc_text)
+            # вопросы строим по полному описанию: на этикетке уже есть жирность и сахар
+            ai_res = await _ai(ai.get_questions_for_ai, desc_text)
+            dish = ask_text or ai_res.get("dish", ask_text) or ask_text
             questions = ai.ensure_questions(ask_text, ai_res.get("questions", []))
+            if label:
+                questions = ai.filter_label_questions(questions, label)
             if not questions:
                 # название понятно и вес уже назван — считаем сразу
                 await message.answer(f"Понял. Секунду, считаю «{_esc(dish)}»...")
-                food_data = await _ai(ai.calculate_nutrition, dish, desc)
+                if label and label.get("weight"):
+                    food_data = ai.calculate_from_label(dish, label, label["weight"])
+                else:
+                    food_data = await _ai(ai.calculate_nutrition, dish, desc_text)
                 if food_data and food_data.get("calories") is not None:
                     await _save_food_and_reply(message, user_id, food_data, fallback_dish=dish,
-                                               today_str=today_str, is_fix=False)
+                                               today_str=today_str, is_fix=False,
+                                               extra_note="Считал по этикетке." if label and label.get("weight") else "")
                 else:
                     await message.answer("Не смог посчитать. Напиши, пожалуйста, что это и сколько — например: борщ 300 г.")
                 return
             _pending_clarification[user_id] = {
-                "original_text": desc, "dish": dish, "questions": questions,
+                "original_text": desc_text, "dish": dish, "questions": questions,
                 "answers": [], "current_index": 0, "is_fix": False,
+                "label": label,
             }
             await message.answer(f"Понял: {_esc(dish)}. {_esc(questions[0])}")
             return
@@ -1926,6 +1936,27 @@ async def _finalize_simple_pending(message, user_id, pending, today_str):
     """Досчитывает и сохраняет обычное (не составное) блюдо из отложенных ответов."""
     _pending_clarification.pop(user_id, None)
     dish = pending["dish"]
+
+    label = pending.get("label")
+    if label:
+        weight = None
+        for i, q in enumerate(pending.get("questions") or []):
+            if ai.is_weight_question(q) and i < len(pending.get("answers", [])):
+                m = re.search(r"(\d+(?:[.,]\d+)?)\s*(кг)?", pending["answers"][i])
+                if m:
+                    weight = float(m.group(1).replace(",", "."))
+                    if m.group(2):
+                        weight *= 1000
+        if not weight:
+            weight = label.get("weight")
+        if weight and weight > 0:
+            food_data = ai.calculate_from_label(dish, label, weight)
+            await message.answer(f"Понял. Секунду, считаю «{_esc(dish)}»...")
+            await _save_food_and_reply(
+                message, user_id, food_data, fallback_dish=dish, today_str=today_str,
+                is_fix=False, extra_note="Считал по этикетке."
+            )
+            return
     parts = [pending.get("original_text", "")]
     if pending.get("portion"):
         parts.append(pending["portion"])
