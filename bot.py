@@ -175,7 +175,44 @@ def _needs_sugar_question(text: str) -> bool:
     low = (text or "").lower().replace("ё", "е")
     if not (any(d in low for d in SUGAR_DRINKS) or _has_stem(low, SWEET_STEMS)):
         return False
-    return not any(w in low for w in ("сахар", "сладк", "несладк", "без добавок", "зеро", "zero", "диетическ"))
+    has_amount = bool(re.search(r"\d+\s*(г|гр|грамм|ложк|ч\.?\s*л|ст\.?\s*л|кубик)", low))
+    if "без сахар" in low:
+        return False
+    if "сахар" in low:
+        # «с сахаром» без количества — количество всё равно надо спросить
+        return not has_amount
+    return not any(w in low for w in ("сладк", "несладк", "без добавок", "зеро", "zero", "диетическ"))
+
+
+def _water_amount(text: str):
+    """«вода», «водичка», «стакан воды», «минеральная вода 0,5» → мл, «ask» или None."""
+    low = (text or "").lower().replace("ё", "е").strip().rstrip(".!")
+    m0 = re.fullmatch(r"(?:выпил[аи]?\s+)?(стакан|бутылк\w*)\s+(?:вод[аы]|водичк[аи])", low)
+    if m0:
+        return 250 if m0.group(1) == "стакан" else 500
+    m = re.fullmatch(
+        r"(?:выпил[аи]?|выпито)?\s*(?:(?:минеральн\w*|питьев\w*|чист\w*)\s+)?"
+        r"(?:вод[аы]|водичк[аи])(?:\s+(.+))?", low)
+    if not m:
+        return None
+    tail = (m.group(1) or "").strip()
+    if not tail:
+        return "ask"
+    if tail.startswith("с ") or re.search(r"(?:^|\s)и(?:\s|$)", tail):
+        return None  # «вода с лимоном», «вода и огурец» — это не просто вода
+    if "стакан" in tail and not re.search(r"\d", tail):
+        return 250
+    if "бутылк" in tail and not re.search(r"\d", tail):
+        return 500
+    m2 = re.search(r"(\d+(?:[.,]\d+)?)\s*(мл|л|литр\w*)?", tail)
+    if not m2:
+        return "ask"
+    n = float(m2.group(1).replace(",", "."))
+    unit = (m2.group(2) or "").lower()
+    if not unit and n < 10:
+        unit = "л"  # «вода 0,5» — это пол-литра, а не полмиллилитра
+    ml = int(round(n * 1000)) if unit.startswith("л") else int(round(n))
+    return ml if 0 < ml <= 5000 else None
 
 
 COFFEE_MILK_WORDS = ("латте", "капучино", "раф", "флэт", "мокка", "маккиато", "кофе с молоком")
@@ -236,7 +273,10 @@ def _drink_fields(text: str, kind: str):
         qs.append("Сладкий или без сахара?")
     else:
         fields.append("sugar")
-        qs.append("С сахаром или без? Если с сахаром — сколько ложек или граммов?")
+        if "сахар" in low:
+            qs.append("Сколько сахара — ложек или граммов?")
+        else:
+            qs.append("С сахаром или без? Если с сахаром — сколько ложек или граммов?")
         if any(w in low for w in COFFEE_MILK_WORDS):
             fields.append("milk")
             qs.append("Какое молоко — обычное, обезжиренное или безлактозное?")
@@ -378,13 +418,16 @@ def _zone_choice(raw: str):
 def _zone_text(zone: dict) -> str:
     """«Капучино (140 ккал) + Круасан (320 ккал)» — калории по каждой позиции."""
     parts = []
-    for item in (zone.get("items") or [])[:2]:
+    for item in (zone.get("items") or []):
         name = (item.get("name") or "").strip()
         if not name:
             continue
         parts.append(f"<b>{_esc(name)}</b> ({int(item.get('calories') or 0)} ккал)")
     if parts:
-        return " + ".join(parts)
+        out = " + ".join(parts)
+        if len(parts) > 1:
+            out += f" — всего {int(zone.get('calories') or 0)} ккал"
+        return out
     return f"<b>{_esc(zone.get('dish'))}</b> ({int(zone.get('calories') or 0)} ккал)"
 
 
@@ -592,7 +635,7 @@ def _calc_norms(user: dict) -> dict:
 def _calc_percent(current, target):
     if not target or target == 0:
         return 0
-    return min(100, int(round((current / target) * 100)))
+    return max(0, int(round((current / target) * 100)))
 
 def _calc_percent_range(current, low, high):
     """Процент от диапазона: сначала к верхней границе, потом к нижней (23–24 %)."""
@@ -1147,6 +1190,23 @@ async def _handle_work(message, user_id, text):
                 green = _fix_menu_variant(menu_res.get("green"))
                 yellow = _fix_menu_variant(menu_res.get("yellow"))
                 red = _fix_menu_variant(menu_res.get("red"))
+
+                def _fits(zone, limit, zero_cap=200):
+                    if not zone:
+                        return False
+                    cal = int(zone.get("calories") or 0)
+                    if limit <= 0:
+                        return cal <= zero_cap
+                    return cal <= limit * 1.05
+
+                # вариант не должен противоречить обещанию: зелёный влезает в остаток
+                # до похудения, жёлтый — в остаток до поддержания, красный — выше него
+                if not _fits(green, remaining_loss):
+                    green = None
+                if not _fits(yellow, remaining_support):
+                    yellow = None
+                if red and int(red.get("calories") or 0) <= remaining_support:
+                    red = None
                 if red and (
                     not red.get("dish")
                     or int(red.get("calories") or 0) > 2500
@@ -1226,9 +1286,22 @@ async def _handle_work(message, user_id, text):
                     single = min(candidates, key=lambda it: len(it.get("name", "")))
             if single:
                 _active_menu.pop(user_id, None)
-                await message.answer("Секунду, считаю...")
                 name = single["name"]
-                food_data = await _ai(ai.calculate_nutrition, name, name)
+                w = _water_amount(name)
+                if w is not None:
+                    if isinstance(w, int):
+                        database.add_water(user_id, today_str, w)
+                        total = database.get_day_liquid(user_id, today_str)
+                        await message.answer(f"💧 Воду записал в жидкость: {w} мл. Всего за день: {total} мл.")
+                    else:
+                        _pending_water.add(user_id)
+                        await message.answer("💧 Сколько миллилитров воды? Напиши цифру, например 250.")
+                    return
+                await message.answer("Секунду, считаю...")
+                hint = name
+                if single.get("calories"):
+                    hint = f"{name}, по меню {int(single['calories'])} ккал"
+                food_data = await _ai(ai.calculate_nutrition, name, hint)
                 if food_data and food_data.get('calories') is not None:
                     await _save_food_and_reply(message, user_id, food_data, fallback_dish=name,
                                                today_str=today_str, is_fix=False)
@@ -1328,6 +1401,17 @@ async def _handle_work(message, user_id, text):
         database.add_water(user_id, today_str, ml)
         total = database.get_day_liquid(user_id, today_str)
         await message.answer(f"💧 Записал {ml} мл воды. Всего за день: {total} мл.")
+        return
+
+    water_only = _water_amount(text)
+    if water_only == "ask":
+        _pending_water.add(user_id)
+        await message.answer("💧 Сколько миллилитров воды? Напиши цифру, например 250.")
+        return
+    if isinstance(water_only, int):
+        database.add_water(user_id, today_str, water_only)
+        total = database.get_day_liquid(user_id, today_str)
+        await message.answer(f"💧 Записал {water_only} мл воды. Всего за день: {total} мл.")
         return
 
     water_match = re.match(r"^(?:выпил[аи]?\s+)?(?:вод[аы]|водичк[аи])\s+(\d+(?:[.,]\d+)?)\s*(\u043cл|л|литр\w*)?", text_lower)
@@ -1459,6 +1543,27 @@ async def _handle_work(message, user_id, text):
                    and any(w in low_text for w in ALCOHOL_WORDS))
     if mixed_drink:
         components = [text]  # «виски с колой» — один напиток: спрашиваем объём и Zero
+
+    # воду в составном сообщении («салат и вода 300») отправляем в счётчик жидкости,
+    # а не в дневник еды отдельным блюдом
+    if len(components) > 1:
+        water_ml = 0
+        kept = []
+        for comp in components:
+            w = _water_amount(comp)
+            if isinstance(w, int):
+                water_ml += w
+            elif w == "ask":
+                water_ml += 250
+            else:
+                kept.append(comp)
+        if water_ml:
+            database.add_water(user_id, today_str, water_ml)
+            await message.answer(f"💧 Воду записал в жидкость: {water_ml} мл.")
+        components = kept
+        if not components:
+            return
+
     if len(components) > 1:
         total = {"calories": 0, "protein": 0, "fat": 0, "carbs": 0, "weight": 0, "dish": [], "is_liquid": False, "ml": None, "sugar": 0, "bad_fat": 0, "salt": 0}
         for comp in components:
@@ -1539,9 +1644,58 @@ async def _handle_work(message, user_id, text):
 
     await message.answer(f"Понял: {_esc(dish)}. {_esc(questions[0])}")
 
+_ANSWER_HINTS = (
+    "процент", "ложк", "кубик", "стакан", "пару", "жарен", "варён", "варен",
+    "готов", "грил", "запеч", "тушён", "тушен", "копч", "без ", "с молоком",
+    "на воде", "на молоке", "обычн", "полужир", "обезжир", "цельн", "топлён",
+    "топлен", "растительн", "сливочн", "оливков", "подсолнечн", "майонез",
+    "сметан", "заправк", "соус", "с маслом", "три и два", "два с половиной",
+)
+
+
+def _looks_like_new_dish(text: str, pending: dict) -> bool:
+    """Отличает ответ на уточняющий вопрос от новой еды в том же сообщении."""
+    t = (text or "").strip().lower().replace("ё", "е")
+    if not t:
+        return False
+    if t in ("да", "нет", "неа", "ага", "угу", "не знаю", "незнаю", "хз",
+             "стандарт", "как обычно", "пропустить", "не помню"):
+        return False
+    qs = pending.get("questions") or []
+    q = qs[pending.get("current_index", 0) % max(1, len(qs))].lower() if qs else ""
+    if any(w in q for w in ("скольк", "вес", "грамм", "мл", "объем", "объём")):
+        if re.fullmatch(r"[0-9\s.,]+(г|гр|грамм\w*|мл|л|литр\w*|шт\w*|штук\w*)?", t):
+            return False
+    if "процент" in t:
+        return False
+    if "%" in t and len(t.split()) <= 2:
+        return False
+    if any(h in t for h in _ANSWER_HINTS):
+        return False
+    if re.search(r"\d+\s*(г|гр|грамм|мл|л|шт)", t):
+        return True
+    return len(t.split()) >= 3
+
+
 async def _handle_clarification_answer(message, user_id, text, today_str):
     pending = _pending_clarification.get(user_id)
     if not pending: return
+
+    # Пока висит вопрос, человек может просто написать следующее блюдо.
+    # Не склеиваем его с прошлым: прошлое закрываем средним, новое считаем отдельно.
+    if (not any(pending.get(k) for k in ("photo_confirm", "is_menu_confirm", "precomputed",
+                                         "is_fix", "is_component", "drink"))
+            and _looks_like_new_dish(text, pending)):
+        questions = pending.get("questions") or []
+        missing = max(0, len(questions) - len(pending.get("answers", [])))
+        pending["answers"] = list(pending.get("answers", [])) + ["стандарт"] * missing
+        pending["current_index"] = len(pending["answers"])
+        await message.answer(
+            f"Похоже, это новое блюдо. По «{_esc(pending.get('dish', ''))}» возьму средний показатель."
+        )
+        await _finalize_simple_pending(message, user_id, pending, today_str)
+        await _handle_work(message, user_id, text)
+        return
 
     if pending.get("photo_confirm"):
         low = text.strip().lower().replace("ё", "е")
@@ -1765,6 +1919,11 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
         await _save_food_and_reply(message, user_id, acc, fallback_dish=acc["dish"], today_str=today_str, is_fix=False)
         return
 
+    await _finalize_simple_pending(message, user_id, pending, today_str)
+
+
+async def _finalize_simple_pending(message, user_id, pending, today_str):
+    """Досчитывает и сохраняет обычное (не составное) блюдо из отложенных ответов."""
     _pending_clarification.pop(user_id, None)
     dish = pending["dish"]
     parts = [pending.get("original_text", "")]

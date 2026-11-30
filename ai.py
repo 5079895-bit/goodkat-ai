@@ -256,6 +256,10 @@ _COOKED_WORDS = (
     "сыро", "жарен", "жарк", "варен", "отвар", "пар", "запеч", "тушен", "тушён",
     "грил", "копч", "готов", "припущ", "на гриле",
 )
+_READY_WORDS = (
+    "бульон", "консерв", "копч", "солен", "солён", "вялен", "шпрот", "сардин",
+    "тушенк", "паштет", "колбас", "сосиск", "ветчин", "бекон",
+)
 WINE_STEMS = ("вин", "шампанск", "просекко", "игрист", "портвейн", "кагор", "сангри")
 WINE_QUESTION = "Какое вино — сухое, полусухое или сладкое (десертное)?"
 
@@ -323,6 +327,9 @@ def needs_recipe_question(text: str, questions: list) -> bool:
 def needs_cooking_question(text: str, questions: list) -> bool:
     """Мясо и рыба: способ приготовления меняет калории в 1,5-2 раза — спрашиваем всегда."""
     low = (text or "").lower().replace("ё", "е")
+    # бульон, консервы, копчёное и солёное уже готовы — «сырое/готовое» тут бессмысленно
+    if any(w in low for w in _READY_WORDS):
+        return False
     if not any(w in low for w in _MEAT_FISH):
         return False
     if any(w in low for w in _COOKED_WORDS):
@@ -333,6 +340,11 @@ def needs_cooking_question(text: str, questions: list) -> bool:
 def ensure_questions(text: str, questions: list) -> list:
     """Если количество не названо — вопрос про порцию обязателен. Максимум три."""
     questions = [str(q) for q in (questions or [])][:3]
+    low = (text or "").lower().replace("ё", "е")
+    if any(w in low for w in _READY_WORDS):
+        # бульон и консервы готовы: «сырое или готовое» не спрашиваем
+        questions = [q for q in questions
+                     if not any(x in q.lower() for x in ("сыро", "готов", "приготов"))]
     if has_portion(text):
         # вес уже назван — про количество не переспрашиваем и не ставим его первым
         questions = [q for q in questions if not _WEIGHT_Q.search(q)]
@@ -454,11 +466,15 @@ def split_components(user_text: str) -> list:
 def _explicit_amount(text: str):
     """Явно названное количество: «150 г», «250 мл», «300». Жирность («2,5») не в счёт."""
     low = (text or "").lower()
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(мл)\b", low)
-    if m:
+    label = ("на 100" in low and "ккал" in low)
+    ml_all = list(re.finditer(r"(\d+(?:[.,]\d+)?)\s*(мл)\b", low))
+    g_all = list(re.finditer(r"(\d+(?:[.,]\d+)?)\s*(г|гр|грамм\w*)\b", low))
+    if ml_all:
+        m = ml_all[-1] if label else ml_all[0]
         return float(m.group(1).replace(",", ".")), "мл"
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(г|гр|грамм\w*)\b", low)
-    if m:
+    if g_all:
+        # у этикетки «на 100 г» — первая цифра, а вес порции идёт последней
+        m = g_all[-1] if label and len(g_all) > 1 else g_all[0]
         return float(m.group(1).replace(",", ".")), "г"
     # без единиц весом считаем только правдоподобное количество (не «2 яйца»)
     m = re.search(r"\b(\d{2,4})\b", low)
@@ -476,6 +492,7 @@ def calculate_nutrition(dish_name: str, details: str) -> dict:
 Собранные уточнения от пользователя: "{details}".{standard_hint}
 
 Посчитай итоговые КБЖУ на основе этих данных.
+Правило для упаковки: если в данных есть этикетка (ккал/БЖУ на 100 г) и назван вес порции — считай строго по этикетке для этого веса. weight = вес порции, а не 100 г.
 {FOOD_RULES}
 
 Отвечай СТРОГО в формате JSON, все числовые поля — ЧИСЛАМИ (без слов и единиц):
