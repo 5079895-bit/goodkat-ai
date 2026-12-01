@@ -90,8 +90,8 @@ async def run_dialog():
     database.save_answer(uid, "utc_offset", (12 - utc_hour) % 24)   # у человека полдень
     m = FakeMessage(uid, "итог")
     await bot._handle_message_locked(m)
-    check("днём итог не показывается",
-          not any("Твои итоги" in t for t, _ in m.sent), m.sent[-1][0][:60] if m.sent else "")
+    check("днём итог доступен",
+          any("Твои итоги" in t for t, _ in m.sent), m.sent[-1][0][:60] if m.sent else "")
 
     database.save_answer(uid, "utc_offset", (21 - utc_hour) % 24)   # у человека 21:00
     bot.ai.generate_day_summary = lambda *a, **k: "ИТОГ-ТЕСТ"

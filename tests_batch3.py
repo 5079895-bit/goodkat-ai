@@ -57,8 +57,8 @@ async def main():
           all(bot.BTN_WATER not in row for row in rows), rows)
 
     kotik_rows = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
-    check("внутри «Котик рядом»: подскажи + тёплый вечер",
-          kotik_rows == [[bot.BTN_HELP], [bot.BTN_EVENING], [bot.BTN_BACK]], kotik_rows)
+    check("внутри «Котик рядом»: подскажи + итоги дня",
+          kotik_rows == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_BACK]], kotik_rows)
 
     menu_rows = [[b.text for b in row] for row in bot._menu_keyboard().keyboard]
     check("внутри «Зайти красиво»: по меню + поедим не дома",
@@ -83,26 +83,16 @@ async def main():
     check("«Поедим не дома» честно говорит, что это заглушка",
           "пока не умею" in m.sent[-1].lower(), m.sent[-1][:70])
 
-    # ---------- тёплый вечер ----------
-    m = await send(uid, bot.BTN_EVENING)
-    check("вечер: одно напутствие на входе", "чередуй бокал с водой" in m.sent[-1])
-    check("вечер: режим включён", uid in bot._evening, bot._evening.get(uid))
-
-    today = database._get_user_date(uid, 3)
-    touches = []
-    for i in range(1, 4):
-        m = await send(uid, f"вино {150 * i} мл")
-        touches.append(m.sent[-1])
-        database.add_food  # noqa
-
-    check("вечер: 1-е касание после записи", bot.EVENING_TOUCHES[0] in touches[0])
-    check("вечер: 2-е касание после записи", bot.EVENING_TOUCHES[1] in touches[1])
-    check("вечер: третье касание — мягкий выход", bot.EVENING_BYE in touches[2])
-    check("вечер: режим снят после выхода", uid not in bot._evening)
+    # ---------- тёплый вечер убран ----------
+    check("кнопки «Тёплый вечер» больше нет", not hasattr(bot, "BTN_EVENING"))
+    check("в «Котик рядом» на её месте итоги",
+          any(bot.BTN_SUMMARY in row for row in
+              [[b.text for b in r] for r in bot._kotik_keyboard().keyboard]), None)
 
     m = await send(uid, "вино 150 мл")
-    check("после выхода бот больше не комментирует",
-          not any(t in m.sent[-1] for t in bot.EVENING_TOUCHES + (bot.EVENING_BYE,)))
+    check("после записи нет вечерних комментариев",
+          "чередуй бокал" not in m.sent[-1].lower() and "не отвлекаю" not in m.sent[-1].lower(),
+          m.sent[-1][-80:])
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")

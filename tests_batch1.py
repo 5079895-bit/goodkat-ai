@@ -79,14 +79,14 @@ async def main():
 
     # ---------- BUG-21: режим неполного дня ----------
     captured = {}
-    def fake_summary(user, summary, liquid, partial=False):
-        captured["partial"] = partial
+    def fake_summary(*a, **k):
+        captured["stage"] = a[3]
         return "Понял."
     bot.ai.generate_day_summary = fake_summary
     m = M(uid, "итог")
     database.add_food(uid, today, "Кофе", 90, 3, 3, 5, 0, 0, 200, is_liquid=1, ml=200)
     await bot._send_day_summary(m, uid)
-    check("малый день уходит в режим «в бегах»", captured.get("partial") is True, captured)
+    check("малый день уходит в режим «мало»", captured.get("stage") == "little", captured)
 
     # ---------- BUG-20: ответ «Обычное» без контекста ----------
     m2 = M(uid, "Обычное")

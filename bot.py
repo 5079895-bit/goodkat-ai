@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 import os
 import re
 from datetime import datetime, timedelta
@@ -48,19 +49,17 @@ _active_menu: dict[int, dict] = {}
 
 # ПЕРЕМЕННЫЕ ДЛЯ ФОТО НАПИТКОВ
 _pending_water: set[int] = set()
-_evening: dict[int, dict] = {}
 
 _no_guilt_shown_today: dict[int, str] = {}
 
 BTN_EAT = "🍽 ЗАПИСАТЬ ЕДУ"
-BTN_SUMMARY = "⏰ ИТОГ ДНЯ"
+BTN_SUMMARY = "🐾 ИТОГИ ДНЯ"
 BTN_HELP = "🐾 КОТИК, ПОДСКАЖИ"
 BTN_MENU = "✨ ЗАЙТИ КРАСИВО"
 BTN_WATER = "💧 ВОДА"
 BTN_KOTIK = "🐾 КОТИК РЯДОМ"
 BTN_MENU_SEARCH = "🐾 ПОИЩЕМ ПО МЕНЮ"
 BTN_EAT_OUT = "🐾 ПОЕДИМ НЕ ДОМА"
-BTN_EVENING = "🥂 ТЁПЛЫЙ ВЕЧЕР С БОКАЛОМ"
 BTN_BACK = "⬅️ Назад"
 BTN_CONTINUE = "➡️ Продолжаем?"
 BTN_AGREE = "✅ Согласна / Согласен"
@@ -70,7 +69,7 @@ BTN_HELP_NO = "😺 Нет"
 # Маркеры, по которым понимаем, что ИИ не уверен в напитке
 _CONTROL_BUTTONS = (
     BTN_EAT, BTN_HELP, BTN_SUMMARY, BTN_MENU, BTN_WATER,
-    BTN_KOTIK, BTN_MENU_SEARCH, BTN_EAT_OUT, BTN_EVENING, BTN_BACK, BTN_CONTINUE,
+    BTN_KOTIK, BTN_MENU_SEARCH, BTN_EAT_OUT, BTN_BACK, BTN_CONTINUE,
 )
 
 
@@ -89,18 +88,6 @@ DIARY_HELP_TEXT = (
     "📷 Мы только учимся распознавать еду по фото. Если что-то не пойму — уточню, без переживаний."
 )
 DIARY_HELP_TAIL = "Расскажи, пожалуйста, что ты сегодня уже ел и пил. Поехали! 💚"
-
-EVENING_INTRO = (
-    "🥂 <b>Хорошего вечера!</b>\n\n"
-    "Я рядом и не буду считать каждый глоток. Одно напутствие, и больше не пристаю: "
-    "чередуй бокал с водой — утром скажешь себе спасибо.\n\n"
-    "Дальше просто записывай, что съел и выпил. Без нравоучений и без «а точно ли тебе надо». 💚"
-)
-EVENING_TOUCHES = (
-    "Кстати, стакан воды между бокалами правда помогает утру быть добрее. 💚",
-    "Ты хорошо держишь баланс — наслаждайся вечером, я не мешаю. 🐾",
-)
-EVENING_BYE = "Больше не отвлекаю от компании. Что съешь — просто напиши, запишу без комментариев. 🥂"
 
 def _esc(text) -> str:
     if text is None: return ""
@@ -529,15 +516,9 @@ def _get_lock(user_id: int) -> asyncio.Lock:
     return _user_locks[user_id]
 
 def _main_menu_keyboard(user: dict) -> ReplyKeyboardMarkup:
-    utc_offset = user.get('utc_offset') or 3
-    user_now = datetime.utcnow() + timedelta(hours=utc_offset)
-
     buttons = [[KeyboardButton(text=BTN_EAT)]]
     buttons.append([KeyboardButton(text=BTN_KOTIK)])
     buttons.append([KeyboardButton(text=BTN_MENU)])
-
-    if user_now.hour >= 19:
-        buttons.append([KeyboardButton(text=BTN_SUMMARY)])
 
     return ReplyKeyboardMarkup(
         keyboard=buttons,
@@ -548,7 +529,7 @@ def _kotik_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_HELP)],
-            [KeyboardButton(text=BTN_EVENING)],
+            [KeyboardButton(text=BTN_SUMMARY)],
             [KeyboardButton(text=BTN_BACK)],
         ],
         resize_keyboard=True, is_persistent=True,
@@ -652,6 +633,16 @@ def _normalize(text: str) -> str:
     t = re.sub(r"[,;.!?]+$", "", t).strip()
     return t
 
+SUMMARY_FALLBACKS = {
+    "little": "Записано пока немного — по таким данным сложно оценить день целиком. Это нормально: допиши, что ещё было, и картина сложится. 💚",
+    "under": "День вышел легче обычного. Если это не задумано — можно спокойно добрать еды и белка, без спешки. 💚",
+    "loss": "Хороший день: ты уложился в свою норму без надрыва. Продолжаем в том же духе. 💚",
+    "support": "Чуть плотнее обычного, но это в пределах, вес не пойдёт вверх. Завтра спокойно продолжаем худеть. 💚",
+    "over": "Бывает. Один день ничего не решает — завтра вернёмся к обычному режиму, без откатов и запретов. 💚",
+}
+SUMMARY_ACCENTS = ("белок", "вода", "ритм", "лёгкость", "завтра")
+
+
 async def _send_day_summary(message: types.Message, user_id: int):
     user = database.get_user(user_id)
     today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3))
@@ -667,50 +658,38 @@ async def _send_day_summary(message: types.Message, user_id: int):
     day_prot = summary['protein'] if summary else 0
     day_fat = summary['fat'] if summary else 0
     day_carb = summary['carbs'] if summary else 0
-    target_cal = norms['loss_high']
 
-    if day_cal > (target_cal + 500):
-        if _no_guilt_shown_today.get(user_id) != today_str:
-            conn = database._connect()
-            cursor = conn.cursor()
-            cursor.execute('SELECT dish FROM food_log WHERE user_id = ? AND date = ?', (user_id, today_str))
-            rows = cursor.fetchall()
-            conn.close()
-            dishes = [r['dish'] for r in rows if r['dish']]
-
-            no_guilt_text = await _ai(ai.generate_no_guilt_message, day_cal, target_cal, dishes)
-            await message.answer(_html_safe(no_guilt_text))
-            _no_guilt_shown_today[user_id] = today_str
-            return
-        else:
-            await message.answer("Мы рядом. Всё хорошо. 💚")
-            return
-
-    partial = bool(target_cal) and day_cal < target_cal * 0.35
-
-    if user.get('week', 1) == 1:
-        ai_text = await _ai(ai.generate_day_summary, user, summary, liquid_total, partial) or "Записал, что было. Продолжаем 💚"
-        await message.answer(
-            f"🔥 <b>За сегодня:</b> {day_cal} ккал | Б {day_prot} / Ж {day_fat} / У {day_carb}\n"
-            f"💧 Жидкость: {liquid_total} мл\n\n"
-            f"{_html_safe(ai_text)}",
-            reply_markup=_main_menu_keyboard(user)
-        )
+    # «очень мало»: 1300 ккал для женщин, 1500 для мужчин
+    little_limit = 1500 if (user.get('gender') or 'Ж') == 'М' else 1300
+    if day_cal < little_limit:
+        stage = "little"
+    elif day_cal < norms['loss_low']:
+        stage = "under"
+    elif day_cal <= norms['loss_high']:
+        stage = "loss"
+    elif day_cal <= norms['support_high']:
+        stage = "support"
     else:
-        p_cal = _calc_percent_range(day_cal, norms['loss_low'], norms['loss_high'])
-        p_prot = _calc_percent(day_prot, norms['protein_high'])
-        p_water = _calc_percent(liquid_total, norms['water_high'])
+        stage = "over"
 
-        ai_text = await _ai(ai.generate_day_summary, user, summary, liquid_total, partial) or "Хороший ритм! 💚"
+    # каждый раз новый акцент — тексты не повторяются от нажатия к нажатию
+    accent = random.choice(SUMMARY_ACCENTS)
+    low_protein = day_prot < norms['protein_low']
+    low_water = liquid_total < norms['water_low']
+    ai_text = await _ai(ai.generate_day_summary, user, summary, liquid_total,
+                        stage, accent, low_protein, low_water)
+    if not ai_text:
+        ai_text = SUMMARY_FALLBACKS[stage]
 
-        text = (
-            f"🐾 <b>Твои итоги дня:</b>\n"
-            f"🔥 Калории: {day_cal} из {norms['loss_low']}–{norms['loss_high']} ккал (<b>{p_cal}%</b>)\n"
-            f"🥩 Белок: {day_prot} из {norms['protein_high']} г ({p_prot}%)\n"
-            f"💧 Жидкость: {liquid_total} из {norms['water_high']} мл ({p_water}%)\n\n"
-            f"{_html_safe(ai_text)}"
-        )
-        await message.answer(text, reply_markup=_main_menu_keyboard(user))
+    text = (
+        f"🐾 <b>Твои итоги дня:</b>\n"
+        f"🔥 Калории: {day_cal} ккал\n"
+        f"🥩 Белок: {day_prot:g} г\n"
+        f"🍞 Жиры: {day_fat:g} г · Углеводы: {day_carb:g} г\n"
+        f"💧 Жидкость: {liquid_total} мл\n\n"
+        f"{_html_safe(ai_text)}"
+    )
+    await message.answer(text, reply_markup=_main_menu_keyboard(user))
 
 # ==================== ОБРАБОТЧИКИ КНОПОК МЕНЮ (INLINE) ====================
 
@@ -906,7 +885,6 @@ async def cmd_reset_test(message: types.Message):
     _active_menu.pop(user_id, None)
     _pending_menu_mode.pop(user_id, None)
     _pending_water.discard(user_id)
-    _evening.pop(user_id, None)
     await message.answer("🧹 Тест сброшен. Всё удалено. Ты на первой неделе.", reply_markup=_main_menu_keyboard(database.get_user(user_id)))
 
 @dp.message()
@@ -1335,11 +1313,10 @@ async def _handle_work(message, user_id, text):
         return
 
     if text == BTN_KOTIK:
-        await message.answer("🐾 Я рядом. Могу подсказать по питанию или пожелать хорошего отдыха:", reply_markup=_kotik_keyboard())
+        await message.answer("🐾 Я рядом. Могу подсказать по питанию или показать итоги дня:", reply_markup=_kotik_keyboard())
         return
 
     if text == BTN_BACK:
-        _evening.pop(user_id, None)
         await message.answer("Возвращаемся. Что делаем дальше?", reply_markup=_main_menu_keyboard(user))
         return
 
@@ -1356,34 +1333,6 @@ async def _handle_work(message, user_id, text):
             "🐾 Пока не умею искать меню по названию заведения — эту кнопку мы ещё делаем. "
             "А если пришлёшь фото меню или напишешь блюда текстом, я помогу сориентироваться прямо сейчас."
         )
-        return
-
-    if text == BTN_EVENING:
-        await message.answer("Секунду, устроюсь поудобнее... 🐾")
-        day = database.get_day_summary(user_id, today_str) or {}
-        ctx = {
-            "name": (user or {}).get("name") or "",
-            "calories": day.get("calories") or 0,
-            "support_norm": round((_calc_norms(user or {}).get("support_low", 0) +
-                                   _calc_norms(user or {}).get("support_high", 0)) / 2),
-            "hour": (datetime.utcnow() + timedelta(hours=((user or {}).get('utc_offset') or 3))).hour,
-            "drinks": "",
-        }
-        ai_res = await _ai(ai.evening_messages, ctx)
-        if ai_res and ai_res.get("intro"):
-            intro = (_esc(ai_res["intro"]) +
-                     "\n\nДальше просто записывай, что съел и выпил — я рядом и без комментариев. 🥂")
-            phrases = [_esc(t) for t in ai_res.get("touches", [])]
-        else:
-            intro = EVENING_INTRO
-            phrases = list(EVENING_TOUCHES)
-        _evening[user_id] = {"date": today_str, "touches": 1, "phrases": phrases}
-        await message.answer(intro, reply_markup=_main_menu_keyboard(user))
-        return
-
-    if text_lower in ("хватит", "выход", "закончили") and user_id in _evening:
-        _evening.pop(user_id, None)
-        await message.answer("Понял, больше не отвлекаю. Хорошего вечера! 🥂")
         return
 
     if text == BTN_WATER:
@@ -1439,15 +1388,6 @@ async def _handle_work(message, user_id, text):
         _pending_clarification.pop(user_id, None)
         _active_menu.pop(user_id, None)
         _pending_menu_mode.pop(user_id, None)
-
-        # итог — только вечером, после 19:00 по времени человека
-        user_now = datetime.utcnow() + timedelta(hours=(user.get('utc_offset') or 3))
-        if user_now.hour < 19:
-            await message.answer(
-                "Итоги с оценкой пройденного пути сможем подвести после 19 часов, "
-                "будет отдельная кнопка, а пока продолжаем записывать что съели и выпили."
-            )
-            return
 
         await _send_day_summary(message, user_id)
         return
@@ -1621,9 +1561,6 @@ async def _handle_work(message, user_id, text):
     ai_res = await _ai(ai.get_questions_for_ai, text)
     dish = ai_res.get("dish", text)
     questions = ai.ensure_questions(text, ai_res.get("questions", []))
-    if questions and user_id in _evening:
-        # «Тёплый вечер» — не допрашиваем: считаем по среднему и пишем «примерно»
-        questions = []
 
     if not questions:
         food_data = await _ai(ai.calculate_nutrition, dish, text)
@@ -2113,17 +2050,6 @@ async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today
          reply_text += "\n\n<i>Взял средний показатель.</i>"
     elif extra_note:
         reply_text += f"\n\n<i>{extra_note}</i>"
-
-    evening = _evening.get(user_id)
-    if evening and evening.get("date") == today_str:
-        phrases = evening.get("phrases") or list(EVENING_TOUCHES)
-        evening["touches"] = evening.get("touches", 1) + 1
-        if evening["touches"] <= 1 + len(phrases):
-            reply_text += "\n\n<i>" + phrases[evening["touches"] - 2] + "</i>"
-            _evening[user_id] = evening
-        else:
-            reply_text += "\n\n<i>" + EVENING_BYE + "</i>"
-            _evening.pop(user_id, None)
 
     await message.answer(reply_text, reply_markup=_food_inline_keyboard())
 

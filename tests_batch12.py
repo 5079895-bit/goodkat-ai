@@ -1,10 +1,10 @@
-"""Итог дня: только вечером, кнопкой после 19:00."""
+"""Итог дня: доступен всегда, без процентов, оценка по состоянию дня."""
 import os, asyncio, tempfile
 os.environ.setdefault("BOT_TOKEN", "123456:TEST")
 os.environ.setdefault("DEEPSEEK_API_KEY", "sk-test")
 
 import database
-database.DB_PATH = os.path.join(tempfile.mkdtemp(), "b13.db")
+database.DB_PATH = os.path.join(tempfile.mkdtemp(), "b12.db")
 import bot
 
 ok = []
@@ -18,7 +18,7 @@ class M:
         self.from_user = type("U", (), {"id": uid})()
         self.text = text; self.photo = None; self.caption = None
         self.chat = type("C", (), {"id": uid})(); self.message_id = 1
-        self.html_text = ""; self.sent = []; self.markup = None
+        self.sent = []; self.markup = None
     async def answer(self, text, **kw):
         self.sent.append(text)
         if kw.get("reply_markup") is not None: self.markup = kw["reply_markup"]
@@ -29,42 +29,67 @@ class M:
 
 async def main():
     database.init_db()
-    bot.ai.generate_day_summary = lambda *a, **k: "ИТОГ-ЗАГЛУШКА"
+    calls = []
 
-    def make_user(uid, offset):
+    def fake_summary(*a, **k):
+        calls.append(a)
+        return "Мягкая оценка дня."
+
+    bot.ai.generate_day_summary = fake_summary
+
+    def make_user(uid, gender="М", week=2):
         database.create_user(uid); database.set_step(uid, 10)
-        for k, v in [("week", 2), ("gender", "М"), ("height", 178), ("weight", 95),
-                     ("age", 45), ("lifestyle", "сидячий"), ("utc_offset", offset)]:
-            database.save_answer(uid, k, v)
+        for key, val in [("week", week), ("gender", gender), ("height", 178),
+                         ("weight", 95), ("age", 45), ("lifestyle", "сидячий")]:
+            database.save_answer(uid, key, val)
+        return database._get_user_date(uid, 3)
 
-    # день (offset 3 — сейчас ~11:30 МСК)
-    make_user(601, 3)
+    # 1. итог доступен днём, а не только после 19:00
+    today = make_user(601, "М")
+    database.add_food(601, today, "Завтрак", 300, 20, 10, 30, 0, 0, 200)
     m = M(601, "итог")
     await bot._handle_message_locked(m)
     reply = m.sent[-1]
-    check("днём итог не показывается", "ИТОГ-ЗАГЛУШКА" not in reply and "Твои итоги" not in reply, reply[:70])
-    check("днём бот мягко объясняет про вечер", "после 19 часов" in reply and "отдельная кнопка" in reply, reply[:90])
+    check("итог работает днём", "Твои итоги" in reply, reply[:80])
+    check("без процентов", "%" not in reply, reply[:120])
+    check("без «из нормы»", " из " not in reply, reply[:120])
 
+    # 2. числа: калории, БЖУ, белок, жидкость
+    database.add_food(601, today, "Обед", 1700, 100, 60, 150, 10, 5, 400)
+    database.add_water(601, today, 900)
     m2 = M(601, bot.BTN_SUMMARY)
     await bot._handle_message_locked(m2)
-    check("кнопка днём тоже не даёт итог", "ИТОГ-ЗАГЛУШКА" not in m2.sent[-1])
+    r2 = m2.sent[-1]
+    check("калории числом", "Калории: 2000" in r2, r2[:160])
+    check("белок числом", "Белок: 120" in r2, r2[:160])
+    check("жиры и углеводы", "Жиры: 70" in r2 and "Углеводы: 180" in r2, r2[:160])
+    check("жидкость числом", "Жидкость: 900" in r2, r2[:160])
 
-    # вечер (offset 13 — сейчас ~21:30)
-    make_user(602, 13)
-    m3 = M(602, bot.BTN_SUMMARY)
-    await bot._handle_message_locked(m3)
-    check("вечером кнопка даёт итог",
-          any("ИТОГ-ЗАГЛУШКА" in t or "ничего не записывал" in t for t in m3.sent), m3.sent[-1][:70])
+    # 3. каждое нажатие — новый вызов ИИ
+    before = len(calls)
+    await bot._handle_message_locked(M(601, bot.BTN_SUMMARY))
+    await bot._handle_message_locked(M(601, bot.BTN_SUMMARY))
+    check("каждое нажатие считает заново", len(calls) == before + 2, len(calls) - before)
 
-    # меню: кнопка появляется только вечером
-    rows_day = [[b.text for b in r] for r in bot._main_menu_keyboard({"utc_offset": None}).keyboard]
-    check("днём в меню нет кнопки «ИТОГ ДНЯ»",
-          all(bot.BTN_SUMMARY not in row for row in rows_day), rows_day)
+    # 4. стадии по калориям
+    async def stage(uid, gender, kcal):
+        d = make_user(uid, gender)
+        database.add_food(uid, d, "Тест", kcal, 50, 40, 100, 0, 0, 500)
+        calls.clear()
+        await bot._handle_message_locked(M(uid, bot.BTN_SUMMARY))
+        return calls[-1][3] if calls else None
 
-    evening_user = database.get_user(602)
-    rows_evening = [[b.text for b in r] for r in bot._main_menu_keyboard(evening_user).keyboard]
-    check("вечером кнопка «ИТОГ ДНЯ» есть",
-          any(bot.BTN_SUMMARY in row for row in rows_evening), rows_evening)
+    check("женщина 1200 ккал — «мало»", await stage(701, "Ж", 1200) == "little")
+    check("мужчина 1400 ккал — «мало»", await stage(702, "М", 1400) == "little")
+    check("мужчина 1600 ккал — легче обычного", await stage(703, "М", 1600) == "under")
+    check("в норме похудения — хвалим", await stage(704, "М", 1800) == "loss")
+    check("выше похудения, но до поддержания", await stage(705, "М", 2200) == "support")
+    check("перебор — спокойно", await stage(706, "М", 2500) == "over")
+
+    # 5. кнопка живёт в «Котик рядом»
+    kotik = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
+    check("в «Котик рядом» есть итоги", any(bot.BTN_SUMMARY in row for row in kotik), kotik)
+    check("вечер удалён", not hasattr(bot, "BTN_EVENING"))
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")

@@ -64,14 +64,14 @@ async def main():
     check("после записи: диапазон", f"{norms['loss_low']}–{norms['loss_high']} ккал" in saved, saved)
 
     # кнопки капсом
-    check("кнопка вечера капсом", bot.BTN_EVENING == "🥂 ТЁПЛЫЙ ВЕЧЕР С БОКАЛОМ", bot.BTN_EVENING)
+    check("итоги в «Котик рядом»", any(bot.BTN_SUMMARY in [b.text for b in r] for r in bot._kotik_keyboard().keyboard))
     check("кнопка меню капсом", bot.BTN_MENU_SEARCH == "🐾 ПОИЩЕМ ПО МЕНЮ", bot.BTN_MENU_SEARCH)
     check("кнопка не дома капсом", bot.BTN_EAT_OUT == "🐾 ПОЕДИМ НЕ ДОМА", bot.BTN_EAT_OUT)
 
     # текст «Котик рядом»
     m2 = M(uid, bot.BTN_KOTIK)
     await bot._handle_message_locked(m2)
-    check("котик: новый текст", "по питанию" in m2.sent[-1] and "хорошего отдыха" in m2.sent[-1], m2.sent[-1])
+    check("котик: новый текст", "по питанию" in m2.sent[-1] and "итоги дня" in m2.sent[-1], m2.sent[-1])
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")

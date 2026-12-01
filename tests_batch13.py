@@ -1,10 +1,11 @@
-"""Тёплый вечер: ИИ-текст, запасной вариант и касания."""
+"""«Тёплый вечер» удалён: кнопки нет, логики нет, итоги на его месте."""
 import os, asyncio, tempfile
 os.environ.setdefault("BOT_TOKEN", "123456:TEST")
 os.environ.setdefault("DEEPSEEK_API_KEY", "sk-test")
 
 import database
-database.DB_PATH = os.path.join(tempfile.mkdtemp(), "b14.db")
+database.DB_PATH = os.path.join(tempfile.mkdtemp(), "b13.db")
+import ai
 import bot
 
 ok = []
@@ -34,44 +35,22 @@ def make_user(uid):
 async def main():
     database.init_db()
 
-    # 1. ИИ включён: берём его текст и его касания
+    check("кнопки вечера больше нет", not hasattr(bot, "BTN_EVENING"))
+    check("состояния вечера больше нет", not hasattr(bot, "_evening"))
+    check("текстов вечера больше нет",
+          not any(hasattr(bot, n) for n in ("EVENING_INTRO", "EVENING_TOUCHES", "EVENING_BYE")))
+    check("функции вечера в ИИ больше нет", not hasattr(ai, "evening_messages"))
+
     make_user(7001)
-    bot.ai.evening_messages = lambda ctx: {
-        "intro": "Дим, вечер твой — просто чередуй бокал с водой.",
-        "touches": ["Первое касание от ИИ.", "Второе касание от ИИ."]}
-    m = M(7001, bot.BTN_EVENING)
-    await bot._handle_message_locked(m)
-    check("вступление взято у ИИ", "чередуй бокал с водой" in m.sent[-1], m.sent[-1][:70])
-    check("служебные фразы не подставились", m.sent[-1] != bot.EVENING_INTRO)
-    check("касания сохранены", bot._evening[7001]["phrases"] == ["Первое касание от ИИ.", "Второе касание от ИИ."])
+    kotik = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
+    check("в «Котик рядом» вместо вечера — итоги",
+          kotik == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_BACK]], kotik)
 
-    bot.ai.calculate_nutrition = lambda d, det: {
-        "dish": "Виски", "weight": 50, "calories": 115, "protein": 0, "fat": 0,
-        "carbs": 0, "sugar": 0, "bad_fat": 0, "salt": 0, "is_liquid": True, "ml": 50}
-    bot.ai.split_components = lambda t: [t]
-    bot.ai.get_questions_for_ai = lambda t: {"dish": "Виски", "questions": []}
-
-    m = M(7001, "виски 50")
+    # «хватит» больше не прощается по-вечернему
+    m = M(7001, "хватит")
     await bot._handle_message_locked(m)
-    check("после записи — касание от ИИ", "Первое касание от ИИ." in m.sent[-1], m.sent[-1][-60:])
-
-    m = M(7001, "вино 150")
-    await bot._handle_message_locked(m)
-    check("второе касание тоже от ИИ", "Второе касание от ИИ." in m.sent[-1], m.sent[-1][-60:])
-
-    m = M(7001, "пиво 500")
-    await bot._handle_message_locked(m)
-    check("третьего касания нет — прощание",
-          "Второе касание" not in m.sent[-1] and "не отвлекаю" in m.sent[-1], m.sent[-1][-60:])
-
-    # 2. ИИ не ответил: запасной вариант не ломает сценарий
-    make_user(7002)
-    bot.ai.evening_messages = lambda ctx: None
-    m = M(7002, bot.BTN_EVENING)
-    await bot._handle_message_locked(m)
-    check("без ИИ работает запасной текст", "Тёплый вечер" in m.sent[-1] or "вечера" in m.sent[-1].lower(),
-          m.sent[-1][:70])
-    check("запасные касания на месте", len(bot._evening[7002]["phrases"]) >= 1)
+    text = " ".join(m.sent)
+    check("нет вечернего прощания", "не отвлекаю" not in text and "вечера" not in text.lower(), text[:80])
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")
