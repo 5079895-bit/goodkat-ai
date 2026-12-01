@@ -59,12 +59,12 @@ async def main():
     m = await send(uid, bot.BTN_MENU)
     labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
     check("«Зайти красиво»: подменю без «Назад»",
-          labels == ["🐾 Поищем по меню", "🐾 Поедим не дома"], labels)
+          labels == ["🐾 ПОИЩЕМ ПО МЕНЮ", "🐾 ПОЕДИМ НЕ ДОМА"], labels)
 
     m = await send(uid, bot.BTN_KOTIK)
     labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
     check("«Котик рядом»: подскажи, итоги, вес — без «Назад»",
-          labels == ["🐾 Подскажи", "🐾 Итоги дня", "⚖️ Мой вес"], labels)
+          labels == ["🐾 КОТИК, ПОДСКАЖИ", "🐾 ИТОГИ ДНЯ", "⚖️ МОЙ ВЕС"], labels)
     kb = m.sent  # клавиатуру не проверяем по объекту, только факт ответа
 
     m = await send(uid, bot.BTN_MENU_SEARCH)
@@ -79,7 +79,7 @@ async def main():
     check("кнопки «Тёплый вечер» больше нет", not hasattr(bot, "BTN_EVENING"))
     mk = await send(uid, bot.BTN_KOTIK)
     inline = [b.text for row in mk.markup.inline_keyboard for b in row] if mk.markup else []
-    check("в «Котик рядом» на её месте итоги", "🐾 Итоги дня" in inline, inline)
+    check("в «Котик рядом» на её месте итоги", "🐾 ИТОГИ ДНЯ" in inline, inline)
 
     m = await send(uid, "вино 150 мл")
     check("после записи нет вечерних комментариев",

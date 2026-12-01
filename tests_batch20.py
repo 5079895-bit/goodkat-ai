@@ -69,7 +69,7 @@ async def main():
     # кнопки капсом
     mk = M(uid, bot.BTN_KOTIK)
     await bot._handle_message_locked(mk)
-    check("итоги в «Котик рядом»", any(b.text == "🐾 Итоги дня" for row in mk.markup.inline_keyboard for b in row) if mk.markup else False)
+    check("итоги в «Котик рядом»", any(b.text == "🐾 ИТОГИ ДНЯ" for row in mk.markup.inline_keyboard for b in row) if mk.markup else False)
     check("кнопка меню капсом", bot.BTN_MENU_SEARCH == "🐾 ПОИЩЕМ ПО МЕНЮ", bot.BTN_MENU_SEARCH)
     check("кнопка не дома капсом", bot.BTN_EAT_OUT == "🐾 ПОЕДИМ НЕ ДОМА", bot.BTN_EAT_OUT)
 

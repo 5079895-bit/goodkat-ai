@@ -90,7 +90,7 @@ async def main():
     mk = M(601, bot.BTN_KOTIK)
     await bot._handle_message_locked(mk)
     inline = [b.text for row in mk.markup.inline_keyboard for b in row] if mk.markup else []
-    check("в «Котик рядом» есть итоги", "🐾 Итоги дня" in inline, inline)
+    check("в «Котик рядом» есть итоги", "🐾 ИТОГИ ДНЯ" in inline, inline)
     check("вечер удалён", not hasattr(bot, "BTN_EVENING"))
 
     bad = [n for n, c in ok if not c]

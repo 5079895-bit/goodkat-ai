@@ -28,8 +28,11 @@ class M:
         self.from_user = type("U", (), {"id": uid})()
         self.text = text; self.photo = [Photo()] if photo else None; self.caption = None
         self.chat = type("C", (), {"id": uid})(); self.message_id = 1
-        self.sent = []
-    async def answer(self, text, **kw): self.sent.append(text); return self
+        self.sent = []; self.markup = None
+    async def answer(self, text, **kw):
+        self.sent.append(text)
+        if kw.get("reply_markup") is not None: self.markup = kw["reply_markup"]
+        return self
     async def edit_text(self, text, **kw): self.sent.append(text); return self
     async def edit_reply_markup(self, reply_markup=None): return self
 
@@ -64,6 +67,9 @@ async def main():
     reply = m.sent[-1]
     check("фото: сначала название", "Вижу: Куриная грудка с рисом" in reply, reply)
     check("фото: спросили «верно?»", "Верно?" in reply, reply)
+    labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
+    check("фото: кнопки «Да, верно» и «Нет, не то»",
+          labels == ["✅ Да, верно", "❌ Нет, не то"], labels)
     check("фото: цифр до «да» нет", "ккал" not in reply, reply)
 
     # 2. «да» → вопрос про вес, а не запись
@@ -165,6 +171,30 @@ async def main():
                                          "description": "Тарелка с супом-пюре, миска с салатом, тарелка с мясом (похоже на язык)"}
     m11 = M(uid5, photo=True); await bot._handle_photo(m11, uid5)
     check("«похоже на» не даёт вопрос про кружку", "кружк" not in m11.sent[-1].lower() and "пил" not in m11.sent[-1].lower(), m11.sent[-1])
+
+    # кнопки подтверждения работают как ответы «да»/«нет»
+    class CB:
+        def __init__(self, uid, data):
+            self.from_user = type("U", (), {"id": uid})(); self.message = M(uid)
+            self.data = data
+        async def answer(self, **kw): pass
+
+    uid2 = 9101; make_user(uid2)
+    def photo_pending(uid):
+        bot._pending_clarification[uid] = {"photo_confirm": True, "original_text": "Борщ 300 г",
+            "ask_text": "Борщ", "dish": "Борщ", "is_compound": False, "is_drink": False,
+            "questions": [], "answers": [], "current_index": 0, "is_fix": False}
+
+    photo_pending(uid2)
+    cb = CB(uid2, "photo_no")
+    await bot.cb_photo_confirm(cb)
+    check("кнопка «Нет»: просит написать словами", "Ой, извини" in cb.message.sent[-1], cb.message.sent[-1][:60])
+    check("кнопка «Нет»: состояние снято", uid2 not in bot._pending_clarification)
+
+    photo_pending(uid2)
+    cb = CB(uid2, "photo_yes")
+    await bot.cb_photo_confirm(cb)
+    check("кнопка «Да»: спрашивает вес", "Понял: Борщ" in cb.message.sent[-1], cb.message.sent[-1][:80])
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")

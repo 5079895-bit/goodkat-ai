@@ -62,7 +62,7 @@ BTN_WATER = "💧 ВОДА"
 BTN_KOTIK = "🐾 КОТИК РЯДОМ"
 BTN_MENU_SEARCH = "🐾 ПОИЩЕМ ПО МЕНЮ"
 BTN_EAT_OUT = "🐾 ПОЕДИМ НЕ ДОМА"
-BTN_WEIGHT = "⚖️ Мой вес"
+BTN_WEIGHT = "⚖️ МОЙ ВЕС"
 BTN_CONTINUE = "➡️ Продолжаем?"
 BTN_AGREE = "✅ Согласна / Согласен"
 BTN_HELP_YES = "🐾 Да"
@@ -829,6 +829,20 @@ async def cb_sugar_router(callback: CallbackQuery):
     await cb_sugar(callback)
 
 
+@dp.callback_query(F.data.in_({"photo_yes", "photo_no"}))
+async def cb_photo_confirm(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    answer = "да" if callback.data == "photo_yes" else "нет"
+    user = database.get_user(user_id)
+    today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3) if user else 3)
+    await callback.answer()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await _handle_clarification_answer(callback.message, user_id, answer, today_str)
+
+
 @dp.callback_query(F.data == "kotik_help")
 async def cb_kotik_help(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -1418,9 +1432,9 @@ async def _handle_work(message, user_id, text):
         await message.answer(
             "🐾 Я рядом. Могу подсказать по питанию, показать итоги дня или записать вес. Что сделать?",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🐾 Подскажи", callback_data="kotik_help")],
-                [InlineKeyboardButton(text="🐾 Итоги дня", callback_data="kotik_summary")],
-                [InlineKeyboardButton(text="⚖️ Мой вес", callback_data="kotik_weight")],
+                [InlineKeyboardButton(text=BTN_HELP, callback_data="kotik_help")],
+                [InlineKeyboardButton(text=BTN_SUMMARY, callback_data="kotik_summary")],
+                [InlineKeyboardButton(text=BTN_WEIGHT, callback_data="kotik_weight")],
             ]))
         return
 
@@ -1521,8 +1535,8 @@ async def _handle_work(message, user_id, text):
             "Я уже за столиком, меню в лапах: пришли его — разберу по калориям и предложу вариант на вечер. "
             "А если меню пока нет, сориентирую, как выбирать на месте.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🐾 Поищем по меню", callback_data="go_menu_search")],
-                [InlineKeyboardButton(text="🐾 Поедим не дома", callback_data="go_eat_out")],
+                [InlineKeyboardButton(text=BTN_MENU_SEARCH, callback_data="go_menu_search")],
+                [InlineKeyboardButton(text=BTN_EAT_OUT, callback_data="go_eat_out")],
             ]),
         )
         return
@@ -2094,7 +2108,12 @@ async def _handle_photo(message, user_id, caption=None):
         "current_index": 0,
         "is_fix": False,
     }
-    await message.answer(f"Вижу: {_esc(name)}.\n\nВерно? Напиши «да» или «нет».")
+    await message.answer(
+        f"Вижу: {_esc(name)}.\n\nВерно?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Да, верно", callback_data="photo_yes"),
+            InlineKeyboardButton(text="❌ Нет, не то", callback_data="photo_no"),
+        ]]))
 
 async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today_str, is_fix=False, extra_note=""):
     cal = food_data.get('calories', 0) or 0

@@ -49,7 +49,7 @@ async def main():
     await bot._handle_message_locked(m)
     labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
     check("в «Котик рядом»: подскажи, итоги, вес — без «Назад»",
-          labels == ["🐾 Подскажи", "🐾 Итоги дня", "⚖️ Мой вес"], labels)
+          labels == ["🐾 КОТИК, ПОДСКАЖИ", "🐾 ИТОГИ ДНЯ", "⚖️ МОЙ ВЕС"], labels)
 
     # «хватит» больше не прощается по-вечернему
     m = M(7001, "хватит")

@@ -98,7 +98,7 @@ async def main():
     m = await send(8002, bot.BTN_KOTIK)
     labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
     check("нет «Назад» в подменю", all("Назад" not in t for t in labels), labels)
-    check("«Мой вес» в котике", "⚖️ Мой вес" in labels, labels)
+    check("«Мой вес» в котике", "⚖️ МОЙ ВЕС" in labels, labels)
     m = await send(8002, bot.BTN_MENU)
     labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
     check("нет «Назад» в меню-подменю", all("Назад" not in t for t in labels), labels)
