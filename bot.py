@@ -1208,30 +1208,37 @@ def _service_reply(text_lower: str):
     if text_lower in OK_WORDS: return "Хорошо! Жду, что съел."
     return None
 
-_MEAT_HINTS = ("куриц", "курин", "мяс", "говяд", "свин", "индейк", "рыб", "котлет", "фарш", "телят", "баран")
+_MEAT_HINTS = ("куриц", "курин", "мяс", "говяд", "свин", "индейк", "рыб", "котлет", "фарш", "телят", "баран",
+               "окороч", "ножк", "бедр", "крыл", "грудк", "филе", "стейк")
 _READY_HINTS = ("варён", "варен", "жарен", "запеч", "пару", "гриль", "копч", "тушён", "тушен", "готов")
 _SALAD_FILL = ("капуст", "огурц", "помидор", "морков", "свекл", "редис", "авокадо", "листь", "руккол", "шпинат")
 _SOUP_KINDS = ("борщ", "щи", "рассольник", "окрошк", "солянк", "уха", "крем", "грибн", "курин", "молочн", "харчо")
 
 
 def _component_questions(comp: str, ai_questions: list) -> list:
-    """Вопросы по компоненту: вес + один важный уточняющий, не больше двух."""
-    qs = ai.ensure_questions(comp, ai_questions)
+    """Все важные вопросы по компоненту: вес, способ, состав, вид — без искусственного лимита."""
+    qs = []
+    for q in ai.ensure_questions(comp, ai_questions):
+        if q and q not in qs:
+            qs.append(q)
     low = (comp or "").lower().replace("ё", "е")
 
+    def has(*words):
+        return any(any(w in q.lower() for w in words) for q in qs)
+
     if any(w in low for w in _MEAT_HINTS) and not any(w in low for w in _READY_HINTS):
-        if not any(any(w in q.lower() for w in ("приготов", "сыр", "жарен", "варён", "варен")) for q in qs):
-            qs.append("Как приготовлено — варёное, жареное, на пару или запечённое?")
+        if not has("приготов", "сыр", "жарен", "варён", "варен"):
+            qs.append("Как приготовлено — сырое, варёное, на пару, жареное или запечённое?")
 
     if "салат" in low and not any(w in low for w in _SALAD_FILL):
-        if not any("состав" in q.lower() or "что в" in q.lower() for q in qs):
+        if not has("состав", "что в"):
             qs.append("Что в салате и с какой заправкой?")
 
     if "суп" in low and not any(w in low for w in _SOUP_KINDS):
-        if not any("какой суп" in q.lower() for q in qs):
+        if not has("какой суп"):
             qs.append("Какой суп — например, борщ, щи, рассольник?")
 
-    return qs[:2]
+    return qs
 
 
 async def _handle_work(message, user_id, text):
@@ -1679,7 +1686,7 @@ async def _handle_work(message, user_id, text):
                     "remaining_components": components[components.index(comp)+1:],
                     "accumulated": total
                 }
-                await message.answer(f"Понял: {_esc(comp_dish)}. {_esc(comp_q[0])}")
+                await message.answer(f"Вижу: {_esc(comp_dish)}. {_esc(comp_q[0])}")
                 return
             else:
                 fd = await _ai(ai.calculate_nutrition, comp_dish, comp)
@@ -2011,7 +2018,7 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
                     "remaining_components": remaining[1:],
                     "accumulated": acc
                 }
-                await message.answer(f"Понял: {_esc(next_dish)}. {_esc(next_q[0])}")
+                await message.answer(f"Вижу: {_esc(next_dish)}. {_esc(next_q[0])}")
                 return
             else:
                 fd = await _ai(ai.calculate_nutrition, next_dish, next_comp)
