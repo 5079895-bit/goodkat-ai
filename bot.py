@@ -1208,6 +1208,32 @@ def _service_reply(text_lower: str):
     if text_lower in OK_WORDS: return "Хорошо! Жду, что съел."
     return None
 
+_MEAT_HINTS = ("куриц", "курин", "мяс", "говяд", "свин", "индейк", "рыб", "котлет", "фарш", "телят", "баран")
+_READY_HINTS = ("варён", "варен", "жарен", "запеч", "пару", "гриль", "копч", "тушён", "тушен", "готов")
+_SALAD_FILL = ("капуст", "огурц", "помидор", "морков", "свекл", "редис", "авокадо", "листь", "руккол", "шпинат")
+_SOUP_KINDS = ("борщ", "щи", "рассольник", "окрошк", "солянк", "уха", "крем", "грибн", "курин", "молочн", "харчо")
+
+
+def _component_questions(comp: str, ai_questions: list) -> list:
+    """Вопросы по компоненту: вес + один важный уточняющий, не больше двух."""
+    qs = ai.ensure_questions(comp, ai_questions)
+    low = (comp or "").lower().replace("ё", "е")
+
+    if any(w in low for w in _MEAT_HINTS) and not any(w in low for w in _READY_HINTS):
+        if not any(any(w in q.lower() for w in ("приготов", "сыр", "жарен", "варён", "варен")) for q in qs):
+            qs.append("Как приготовлено — варёное, жареное, на пару или запечённое?")
+
+    if "салат" in low and not any(w in low for w in _SALAD_FILL):
+        if not any("состав" in q.lower() or "что в" in q.lower() for q in qs):
+            qs.append("Что в салате и с какой заправкой?")
+
+    if "суп" in low and not any(w in low for w in _SOUP_KINDS):
+        if not any("какой суп" in q.lower() for q in qs):
+            qs.append("Какой суп — например, борщ, щи, рассольник?")
+
+    return qs[:2]
+
+
 async def _handle_work(message, user_id, text):
     text_lower = text.lower().strip()
     user = database.get_user(user_id)
@@ -1639,8 +1665,8 @@ async def _handle_work(message, user_id, text):
         for comp in components:
             comp_res = await _ai(ai.get_questions_for_ai, comp)
             comp_dish = comp_res.get("dish", comp)
-            # у составного блюда спрашиваем только порцию: иначе вопросов не счесть
-            comp_q = ai.ensure_questions(comp, comp_res.get("questions", []))[:1]
+            # вес + один важный вопрос по компоненту, не больше двух
+            comp_q = _component_questions(comp, comp_res.get("questions", []))
             if comp_q:
                 _pending_clarification[user_id] = {
                     "original_text": comp,
@@ -1972,8 +1998,7 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
             next_comp = remaining[0]
             next_res = await _ai(ai.get_questions_for_ai, next_comp)
             next_dish = next_res.get("dish", next_comp)
-            # один вопрос на компонент — иначе составное блюдо превращается в допрос
-            next_q = ai.ensure_questions(next_comp, next_res.get("questions", []))[:1]
+            next_q = _component_questions(next_comp, next_res.get("questions", []))
             if next_q:
                 _pending_clarification[user_id] = {
                     "original_text": next_comp,

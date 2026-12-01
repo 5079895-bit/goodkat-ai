@@ -144,8 +144,11 @@ async def main():
     check("составное: сначала название", "Вижу: Суп, салат и мясо" in m9.sent[-1], m9.sent[-1])
     m10 = M(uid4, "да"); await bot._handle_message_locked(m10)
     check("составное: «да» → вопрос про первый компонент", "суп" in m10.sent[-1].lower() and "грамм" in m10.sent[-1].lower(), m10.sent[-1])
-    last = None
-    for ans in ("300", "150", "100"):
+    last = m10
+    # у каждого компонента теперь вес + один важный вопрос (сорт супа, состав салата, способ приготовления мяса)
+    for ans in ("300", "борщ", "150", "с капустой", "100", "варёное"):
+        if uid4 not in bot._pending_clarification:
+            break
         last = M(uid4, ans); await bot._handle_message_locked(last)
     saved4 = last.sent[-1]
     check("составное: сумма всех компонентов", "350" in saved4, saved4)
