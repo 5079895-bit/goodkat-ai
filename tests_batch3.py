@@ -57,12 +57,12 @@ async def main():
           all(bot.BTN_WATER not in row for row in rows), rows)
 
     kotik_rows = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
-    check("внутри «Котик рядом»: подскажи + итоги дня",
-          kotik_rows == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_BACK]], kotik_rows)
+    check("внутри «Котик рядом»: подскажи + итоги + вес",
+          kotik_rows == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_WEIGHT]], kotik_rows)
 
     menu_rows = [[b.text for b in row] for row in bot._menu_keyboard().keyboard]
-    check("внутри «Зайти красиво»: по меню + поедим не дома",
-          menu_rows == [[bot.BTN_MENU_SEARCH], [bot.BTN_EAT_OUT], [bot.BTN_BACK]], menu_rows)
+    check("внутри «Зайти красиво»: по меню + поедим не дома, без «Назад»",
+          menu_rows == [[bot.BTN_MENU_SEARCH], [bot.BTN_EAT_OUT]], menu_rows)
 
     m = await send(uid, bot.BTN_MENU)
     check("«Зайти красиво» открывает своё подменю", m.markup is not None and
@@ -75,9 +75,6 @@ async def main():
     m = await send(uid, bot.BTN_MENU_SEARCH)
     check("«Поищем по меню» просит меню", any("Пришли меню" in t for t in m.sent), m.sent[-1][:60])
     check("режим меню включился", uid in bot._pending_menu_mode)
-
-    m = await send(uid, bot.BTN_BACK)
-    check("«Назад» возвращает главное меню", "Возвращаемся" in m.sent[-1])
 
     m = await send(uid, bot.BTN_EAT_OUT)
     check("«Поедим не дома» честно говорит, что это заглушка",

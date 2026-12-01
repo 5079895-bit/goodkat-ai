@@ -41,6 +41,8 @@ _help_waiting_answer: set[int] = set()
 _pending_clarification: dict[int, dict] = {}
 _pending_week_end: set[int] = set()
 _pending_weekly_weight: set[int] = set()
+_pending_weight: set[int] = set()
+_pending_weight_recalc: dict[int, float] = {}
 _pending_agree: set[int] = set()
 
 # ПЕРЕМЕННЫЕ ДЛЯ МЕНЮ
@@ -60,7 +62,7 @@ BTN_WATER = "💧 ВОДА"
 BTN_KOTIK = "🐾 КОТИК РЯДОМ"
 BTN_MENU_SEARCH = "🐾 ПОИЩЕМ ПО МЕНЮ"
 BTN_EAT_OUT = "🐾 ПОЕДИМ НЕ ДОМА"
-BTN_BACK = "⬅️ Назад"
+BTN_WEIGHT = "⚖️ Мой вес"
 BTN_CONTINUE = "➡️ Продолжаем?"
 BTN_AGREE = "✅ Согласна / Согласен"
 BTN_HELP_YES = "🐾 Да"
@@ -69,7 +71,7 @@ BTN_HELP_NO = "😺 Нет"
 # Маркеры, по которым понимаем, что ИИ не уверен в напитке
 _CONTROL_BUTTONS = (
     BTN_EAT, BTN_HELP, BTN_SUMMARY, BTN_MENU, BTN_WATER,
-    BTN_KOTIK, BTN_MENU_SEARCH, BTN_EAT_OUT, BTN_BACK, BTN_CONTINUE,
+    BTN_KOTIK, BTN_MENU_SEARCH, BTN_EAT_OUT, BTN_WEIGHT, BTN_CONTINUE,
 )
 
 
@@ -515,6 +517,41 @@ def _get_lock(user_id: int) -> asyncio.Lock:
         _user_locks[user_id] = asyncio.Lock()
     return _user_locks[user_id]
 
+WEIGHT_DOWN = (
+    "🎉 Минус {diff} кг с прошлого раза — и это спокойным шагом, без рывков. Ты молодец! 💚",
+    "🎉 Вес пошёл вниз: {diff} кг. Отличная работа — так и держим. 💚",
+    "🎉 Есть результат: {diff} кг меньше. Это твой труд, и он виден. 💚",
+)
+WEIGHT_SAME = (
+    "⚖️ Вес тот же, что и в прошлый раз. Это не застой: тело часто держит воду из-за соли, жары, сна или нагрузки. Плавное снижение идёт волнами — через месяц картина будет видна, главное продолжать путь. 💚",
+    "⚖️ Цифра не изменилась — и это нормально. Вес колеблется из-за воды и соли, а жир уходит медленнее, чем хочется. Через месяц результат будет заметен, просто продолжаем. 💚",
+)
+WEIGHT_UP = (
+    "⚖️ Небольшой плюс — чаще всего это вода и соль, а не жир: так тело реагирует на солёное, недосып или нагрузку. Это не катастрофа и не откат. Идём плавно, результат будет через месяц, главное — продолжать. 💚",
+    "⚖️ Плюс на весах — почти всегда вода, особенно после солёного или тяжёлого дня. Жир так быстро не приходит, это не катастрофа и не откат. Не ругаем себя, продолжаем спокойно: через месяц увидим настоящую динамику. 💚",
+)
+
+
+async def _send_weight_result(message: types.Message, user: dict, weight: float, prev_weight):
+    if prev_weight is None:
+        await message.answer(
+            f"⚖️ Записал вес: {weight:g} кг. Буду сравнивать со следующим взвешиванием. 💚",
+            reply_markup=_main_menu_keyboard(user))
+        return
+
+    diff = round(weight - prev_weight, 1)
+    if diff <= -0.1:
+        text = random.choice(WEIGHT_DOWN).format(diff=f"{abs(diff):g}".replace(".", ","))
+        _pending_weight_recalc[message.from_user.id] = weight
+        text += "\n\nПересчитать нормы под новый вес? Напиши «да» или «нет»."
+    elif diff >= 0.1:
+        text = random.choice(WEIGHT_UP)
+    else:
+        text = random.choice(WEIGHT_SAME)
+
+    await message.answer(text, reply_markup=_main_menu_keyboard(user))
+
+
 def _main_menu_keyboard(user: dict) -> ReplyKeyboardMarkup:
     buttons = [[KeyboardButton(text=BTN_EAT)]]
     buttons.append([KeyboardButton(text=BTN_KOTIK)])
@@ -530,7 +567,7 @@ def _kotik_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=BTN_HELP)],
             [KeyboardButton(text=BTN_SUMMARY)],
-            [KeyboardButton(text=BTN_BACK)],
+            [KeyboardButton(text=BTN_WEIGHT)],
         ],
         resize_keyboard=True, is_persistent=True,
     )
@@ -541,7 +578,6 @@ def _menu_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=BTN_MENU_SEARCH)],
             [KeyboardButton(text=BTN_EAT_OUT)],
-            [KeyboardButton(text=BTN_BACK)],
         ],
         resize_keyboard=True, is_persistent=True,
     )
@@ -944,6 +980,42 @@ async def _handle_message_locked(message: types.Message):
         await message.answer(f"⚖️ Вес записан: {weight} кг. Нормы обновим раз в 3 недели. Продолжаем!", reply_markup=_main_menu_keyboard(database.get_user(user_id)))
         return
 
+    # «Мой вес»: сравнение и мягкий комментарий
+    if user_id in _pending_weight:
+        weight = _parse_weight(text)
+        if weight is None:
+            await message.answer("Напиши, пожалуйста, вес цифрами — например 92,5. 💚")
+            return
+        _pending_weight.discard(user_id)
+        today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3))
+        prev_weight = database.get_last_weight(user_id)
+        if prev_weight is None and user.get('weight'):
+            prev_weight = float(user['weight'])
+        database.add_weight(user_id, today_str, weight)
+        await _send_weight_result(message, user, weight, prev_weight)
+        return
+
+    # пересчёт норм после снижения веса
+    _answer = text.strip().lower()
+    if user_id in _pending_weight_recalc:
+        if _answer in ("да", "ага", "угу", "конечно", "давай", "пересчитай", "пересчитать"):
+            new_weight = _pending_weight_recalc.pop(user_id)
+            database.save_answer(user_id, "weight", new_weight)
+            user = database.get_user(user_id)
+            norms = _calc_norms(user)
+            await message.answer(
+                f"🐾 Готово, нормы обновил под вес {new_weight:g} кг:\n"
+                f"🔥 Поддержание: {norms['support_low']}–{norms['support_high']} ккал\n"
+                f"🎯 Снижение: {norms['loss_low']}–{norms['loss_high']} ккал\n\n"
+                "Продолжаем спокойным шагом. 💚",
+                reply_markup=_main_menu_keyboard(user))
+            return
+        if _answer in ("нет", "не", "неа", "оставь", "не надо"):
+            _pending_weight_recalc.pop(user_id)
+            await message.answer("Хорошо, оставил нормы как есть. 💚", reply_markup=_main_menu_keyboard(user))
+            return
+        _pending_weight_recalc.pop(user_id)
+
     step = user['survey_step']
     if step < 10:
         await _handle_survey(message, user, user_id, text, step)
@@ -1147,7 +1219,9 @@ async def _handle_work(message, user_id, text):
                 )
 
             if not menu_res or not menu_res.get("is_menu"):
-                await message.answer("🐾 Прости, не разобрал фото, пришли ещё раз или напиши что съел — я запишу 💚")
+                _pending_menu_mode.pop(user_id, None)
+                await message.answer("Похоже, это не меню — тогда просто запишу как еду. 🐾")
+                await _handle_work(message, user_id, text)
                 return
 
             _pending_menu_mode.pop(user_id, None)
@@ -1313,11 +1387,7 @@ async def _handle_work(message, user_id, text):
         return
 
     if text == BTN_KOTIK:
-        await message.answer("🐾 Я рядом. Могу подсказать по питанию или показать итоги дня:", reply_markup=_kotik_keyboard())
-        return
-
-    if text == BTN_BACK:
-        await message.answer("Возвращаемся. Что делаем дальше?", reply_markup=_main_menu_keyboard(user))
+        await message.answer("🐾 Я рядом. Могу подсказать по питанию, показать итоги дня или записать вес:", reply_markup=_kotik_keyboard())
         return
 
     if text == BTN_MENU_SEARCH:
@@ -1333,6 +1403,15 @@ async def _handle_work(message, user_id, text):
             "🐾 Пока не умею искать меню по названию заведения — эту кнопку мы ещё делаем. "
             "А если пришлёшь фото меню или напишешь блюда текстом, я помогу сориентироваться прямо сейчас."
         )
+        return
+
+    if text == BTN_WEIGHT:
+        _pending_weight.add(user_id)
+        _pending_clarification.pop(user_id, None)
+        _pending_menu_mode.pop(user_id, None)
+        await message.answer(
+            "⚖️ Напиши текущий вес в кг — например, 92,5. Сравню с прошлым и скажу, что происходит. 💚",
+            reply_markup=_main_menu_keyboard(user))
         return
 
     if text == BTN_WATER:
@@ -2058,8 +2137,13 @@ async def _safe_ask_ai(question):
     except Exception: logger.exception("Ошибка ai.ask_ai_question"); return None
 
 def _parse_weight(text):
-    try: return float(text.strip().replace(",", "."))
-    except ValueError: return None
+    match = re.search(r"\d+(?:[.,]\d+)?", text or "")
+    if not match:
+        return None
+    try:
+        return float(match.group(0).replace(",", "."))
+    except ValueError:
+        return None
 
 async def main():
     database.init_db()

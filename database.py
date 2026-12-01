@@ -344,6 +344,14 @@ def add_weight(user_id, date, weight):
     conn.commit()
     conn.close()
 
+def get_last_weight(user_id):
+    conn = _connect()
+    cursor = conn.cursor()
+    cursor.execute('SELECT weight FROM weight_log WHERE user_id = ? ORDER BY date DESC, id DESC LIMIT 1', (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row['weight'] if row else None
+
 def get_calories_history(user_id, days=7, utc_offset=3):
     cutoff = (datetime.now(timezone.utc) + timedelta(hours=utc_offset)
               - timedelta(days=int(days))).strftime('%Y-%m-%d')

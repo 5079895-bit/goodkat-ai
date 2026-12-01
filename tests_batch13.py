@@ -43,8 +43,8 @@ async def main():
 
     make_user(7001)
     kotik = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
-    check("в «Котик рядом» вместо вечера — итоги",
-          kotik == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_BACK]], kotik)
+    check("в «Котик рядом»: подскажи, итоги, вес",
+          kotik == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_WEIGHT]], kotik)
 
     # «хватит» больше не прощается по-вечернему
     m = M(7001, "хватит")
