@@ -56,20 +56,15 @@ async def main():
     check("в главном меню нет кнопки «Вода»",
           all(bot.BTN_WATER not in row for row in rows), rows)
 
-    kotik_rows = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
-    check("внутри «Котик рядом»: подскажи + итоги + вес",
-          kotik_rows == [[bot.BTN_HELP], [bot.BTN_SUMMARY], [bot.BTN_WEIGHT]], kotik_rows)
-
-    menu_rows = [[b.text for b in row] for row in bot._menu_keyboard().keyboard]
-    check("внутри «Зайти красиво»: по меню + поедим не дома, без «Назад»",
-          menu_rows == [[bot.BTN_MENU_SEARCH], [bot.BTN_EAT_OUT]], menu_rows)
-
     m = await send(uid, bot.BTN_MENU)
-    check("«Зайти красиво» открывает своё подменю", m.markup is not None and
-          "за столиком" in m.sent[-1], m.sent[-1][:60])
+    labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
+    check("«Зайти красиво»: подменю без «Назад»",
+          labels == ["🐾 Поищем по меню", "🐾 Поедим не дома"], labels)
 
     m = await send(uid, bot.BTN_KOTIK)
-    check("кнопка «Котик рядом» открывает подменю", m.markup is not None and "Я рядом" in m.sent[-1], m.sent[-1][:70])
+    labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
+    check("«Котик рядом»: подскажи, итоги, вес — без «Назад»",
+          labels == ["🐾 Подскажи", "🐾 Итоги дня", "⚖️ Мой вес"], labels)
     kb = m.sent  # клавиатуру не проверяем по объекту, только факт ответа
 
     m = await send(uid, bot.BTN_MENU_SEARCH)
@@ -82,9 +77,9 @@ async def main():
 
     # ---------- тёплый вечер убран ----------
     check("кнопки «Тёплый вечер» больше нет", not hasattr(bot, "BTN_EVENING"))
-    check("в «Котик рядом» на её месте итоги",
-          any(bot.BTN_SUMMARY in row for row in
-              [[b.text for b in r] for r in bot._kotik_keyboard().keyboard]), None)
+    mk = await send(uid, bot.BTN_KOTIK)
+    inline = [b.text for row in mk.markup.inline_keyboard for b in row] if mk.markup else []
+    check("в «Котик рядом» на её месте итоги", "🐾 Итоги дня" in inline, inline)
 
     m = await send(uid, "вино 150 мл")
     check("после записи нет вечерних комментариев",

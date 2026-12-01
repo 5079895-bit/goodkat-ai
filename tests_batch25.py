@@ -18,8 +18,11 @@ class M:
         self.from_user = type("U", (), {"id": uid})()
         self.text = text; self.photo = None; self.caption = None
         self.chat = type("C", (), {"id": uid})(); self.message_id = 1
-        self.sent = []
-    async def answer(self, text, **kw): self.sent.append(text); return self
+        self.sent = []; self.markup = None
+    async def answer(self, text, **kw):
+        self.sent.append(text)
+        if kw.get("reply_markup") is not None: self.markup = kw["reply_markup"]
+        return self
     async def edit_text(self, text, **kw): self.sent.append(text); return self
     async def edit_reply_markup(self, reply_markup=None): return self
 
@@ -91,11 +94,14 @@ async def main():
     # 6. «97,2 кг» парсится
     check("вес с «кг» парсится", bot._parse_weight("97,2 кг") == 97.2, bot._parse_weight("97,2 кг"))
 
-    # 7. в подменю нет «Назад», есть «Мой вес»
-    for kb in (bot._kotik_keyboard(), bot._menu_keyboard()):
-        texts = [b.text for row in kb.keyboard for b in row]
-        check("нет «Назад» в подменю", all("Назад" not in t for t in texts), texts)
-    check("«Мой вес» в котике", any(b.text == bot.BTN_WEIGHT for r in bot._kotik_keyboard().keyboard for b in r))
+    # 7. подменю инлайновые: нет «Назад», есть «Мой вес», главное меню не подменяется
+    m = await send(8002, bot.BTN_KOTIK)
+    labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
+    check("нет «Назад» в подменю", all("Назад" not in t for t in labels), labels)
+    check("«Мой вес» в котике", "⚖️ Мой вес" in labels, labels)
+    m = await send(8002, bot.BTN_MENU)
+    labels = [b.text for row in m.markup.inline_keyboard for b in row] if m.markup else []
+    check("нет «Назад» в меню-подменю", all("Назад" not in t for t in labels), labels)
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")

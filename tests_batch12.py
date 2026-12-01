@@ -87,8 +87,10 @@ async def main():
     check("перебор — спокойно", await stage(706, "М", 2500) == "over")
 
     # 5. кнопка живёт в «Котик рядом»
-    kotik = [[b.text for b in row] for row in bot._kotik_keyboard().keyboard]
-    check("в «Котик рядом» есть итоги", any(bot.BTN_SUMMARY in row for row in kotik), kotik)
+    mk = M(601, bot.BTN_KOTIK)
+    await bot._handle_message_locked(mk)
+    inline = [b.text for row in mk.markup.inline_keyboard for b in row] if mk.markup else []
+    check("в «Котик рядом» есть итоги", "🐾 Итоги дня" in inline, inline)
     check("вечер удалён", not hasattr(bot, "BTN_EVENING"))
 
     bad = [n for n, c in ok if not c]

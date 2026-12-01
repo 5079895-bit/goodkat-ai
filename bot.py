@@ -562,27 +562,6 @@ def _main_menu_keyboard(user: dict) -> ReplyKeyboardMarkup:
         resize_keyboard=True, is_persistent=True,
     )
 
-def _kotik_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_HELP)],
-            [KeyboardButton(text=BTN_SUMMARY)],
-            [KeyboardButton(text=BTN_WEIGHT)],
-        ],
-        resize_keyboard=True, is_persistent=True,
-    )
-
-
-def _menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_MENU_SEARCH)],
-            [KeyboardButton(text=BTN_EAT_OUT)],
-        ],
-        resize_keyboard=True, is_persistent=True,
-    )
-
-
 def _continue_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_CONTINUE)]], resize_keyboard=True, is_persistent=True)
 
@@ -850,6 +829,52 @@ async def cb_sugar_router(callback: CallbackQuery):
     await cb_sugar(callback)
 
 
+@dp.callback_query(F.data == "kotik_help")
+async def cb_kotik_help(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    _help_mode.add(user_id)
+    _active_menu.pop(user_id, None)
+    _pending_menu_mode.pop(user_id, None)
+    await callback.answer()
+    await callback.message.answer("Я тут! Спрашивай, что тебя интересует про еду или питание. 💚")
+
+
+@dp.callback_query(F.data == "kotik_summary")
+async def cb_kotik_summary(callback: CallbackQuery):
+    await callback.answer()
+    await _send_day_summary(callback.message, callback.from_user.id)
+
+
+@dp.callback_query(F.data == "kotik_weight")
+async def cb_kotik_weight(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    _pending_weight.add(user_id)
+    _pending_clarification.pop(user_id, None)
+    _pending_menu_mode.pop(user_id, None)
+    user = database.get_user(user_id)
+    await callback.answer()
+    await callback.message.answer(
+        "⚖️ Напиши текущий вес в кг — например, 92,5. Сравню с прошлым и скажу, что происходит. 💚",
+        reply_markup=_main_menu_keyboard(user) if user else None)
+
+
+@dp.callback_query(F.data == "go_menu_search")
+async def cb_go_menu_search(callback: CallbackQuery):
+    _pending_menu_mode[callback.from_user.id] = {"waiting": True}
+    await callback.answer()
+    await callback.message.answer(
+        "🐾 Пришли меню (фото или текстом) — подскажу, что выбрать под твои цифры. "
+        "Без запретов, просто чтобы ты видел картину. 💚")
+
+
+@dp.callback_query(F.data == "go_eat_out")
+async def cb_go_eat_out(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(
+        "🐾 Пока не умею искать меню по названию заведения — эту кнопку мы ещё делаем. "
+        "А если пришлёшь фото меню или напишешь блюда текстом, я помогу сориентироваться прямо сейчас.")
+
+
 @dp.callback_query(F.data == "fix_last")
 async def cb_fix_last(callback: CallbackQuery):
     user_id = callback.from_user.id
@@ -981,6 +1006,9 @@ async def _handle_message_locked(message: types.Message):
         return
 
     # «Мой вес»: сравнение и мягкий комментарий
+    if user_id in _pending_weight and text in _CONTROL_BUTTONS and text != BTN_WEIGHT:
+        _pending_weight.discard(user_id)
+
     if user_id in _pending_weight:
         weight = _parse_weight(text)
         if weight is None:
@@ -1387,7 +1415,13 @@ async def _handle_work(message, user_id, text):
         return
 
     if text == BTN_KOTIK:
-        await message.answer("🐾 Я рядом. Могу подсказать по питанию, показать итоги дня или записать вес:", reply_markup=_kotik_keyboard())
+        await message.answer(
+            "🐾 Я рядом. Могу подсказать по питанию, показать итоги дня или записать вес. Что сделать?",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🐾 Подскажи", callback_data="kotik_help")],
+                [InlineKeyboardButton(text="🐾 Итоги дня", callback_data="kotik_summary")],
+                [InlineKeyboardButton(text="⚖️ Мой вес", callback_data="kotik_weight")],
+            ]))
         return
 
     if text == BTN_MENU_SEARCH:
@@ -1486,7 +1520,10 @@ async def _handle_work(message, user_id, text):
             "🐾 Хочется зайти красиво и не думать о цифрах?\n\n"
             "Я уже за столиком, меню в лапах: пришли его — разберу по калориям и предложу вариант на вечер. "
             "А если меню пока нет, сориентирую, как выбирать на месте.",
-            reply_markup=_menu_keyboard(),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🐾 Поищем по меню", callback_data="go_menu_search")],
+                [InlineKeyboardButton(text="🐾 Поедим не дома", callback_data="go_eat_out")],
+            ]),
         )
         return
 

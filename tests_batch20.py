@@ -18,8 +18,11 @@ class M:
         self.from_user = type("U", (), {"id": uid})()
         self.text = text; self.photo = None; self.caption = None
         self.chat = type("C", (), {"id": uid})(); self.message_id = 1
-        self.sent = []
-    async def answer(self, text, **kw): self.sent.append(text); return self
+        self.sent = []; self.markup = None
+    async def answer(self, text, **kw):
+        self.sent.append(text)
+        if kw.get("reply_markup") is not None: self.markup = kw["reply_markup"]
+        return self
     async def edit_text(self, text, **kw): self.sent.append(text); return self
     async def edit_reply_markup(self, reply_markup=None): return self
 
@@ -64,7 +67,9 @@ async def main():
     check("после записи: диапазон", f"{norms['loss_low']}–{norms['loss_high']} ккал" in saved, saved)
 
     # кнопки капсом
-    check("итоги в «Котик рядом»", any(bot.BTN_SUMMARY in [b.text for b in r] for r in bot._kotik_keyboard().keyboard))
+    mk = M(uid, bot.BTN_KOTIK)
+    await bot._handle_message_locked(mk)
+    check("итоги в «Котик рядом»", any(b.text == "🐾 Итоги дня" for row in mk.markup.inline_keyboard for b in row) if mk.markup else False)
     check("кнопка меню капсом", bot.BTN_MENU_SEARCH == "🐾 ПОИЩЕМ ПО МЕНЮ", bot.BTN_MENU_SEARCH)
     check("кнопка не дома капсом", bot.BTN_EAT_OUT == "🐾 ПОЕДИМ НЕ ДОМА", bot.BTN_EAT_OUT)
 
