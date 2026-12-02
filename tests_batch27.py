@@ -75,6 +75,13 @@ async def main():
     m = M(uid4, bot.BTN_SUMMARY); await bot._handle_message_locked(m)
     check("с профилем: оценивает", "ОЦЕНКА" in m.sent[-1], m.sent[-1][-80:])
 
+    # 6. борщ с говядиной: не спрашиваем «сырое/готовое», считаем добавки
+    bot.ai.get_questions_for_ai = lambda t: {"dish": t, "questions": []}
+    check("борщ: без вопроса про приготовление", not bot.ai.needs_cooking_question("борщ с говядиной и сметаной", []))
+    check("суп: без вопроса про приготовление", not bot.ai.needs_cooking_question("суп с курицей", []))
+    check("котлета: вопрос про приготовление остаётся", bot.ai.needs_cooking_question("котлета", []))
+    check("правило добавок в промпте", "380–430" in bot.ai.FOOD_RULES, "нет правила")
+
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")
     for n in bad: print("  ✗", n)
