@@ -54,6 +54,8 @@ async def main():
     database.init_db()
     uid = 700
     database.create_user(uid); database.set_step(uid, 10); database.save_answer(uid, "week", 2)
+    for _k, _v in [("gender", "М"), ("height", 178), ("weight", 95), ("lifestyle", "сидячий")]:
+        database.save_answer(uid, _k, _v)
     today = database._get_user_date(uid, 3)
     database.add_food(uid, today, "Старый борщ", 500, 10, 20, 30, 0, 0, 300)
 

@@ -43,6 +43,7 @@ _pending_week_end: set[int] = set()
 _pending_weekly_weight: set[int] = set()
 _pending_weight: set[int] = set()
 _pending_weight_recalc: dict[int, float] = {}
+_pending_profile_ask: set[int] = set()
 _pending_agree: set[int] = set()
 
 # ПЕРЕМЕННЫЕ ДЛЯ МЕНЮ
@@ -539,6 +540,13 @@ async def _send_weight_result(message: types.Message, user: dict, weight: float,
             reply_markup=_main_menu_keyboard(user))
         return
 
+    if not user.get("weight"):
+        database.save_answer(message.from_user.id, "weight", weight)
+        await message.answer(
+            f"⚖️ Записал вес: {weight:g} кг. Теперь он будет стартовым для расчётов. 💚",
+            reply_markup=_main_menu_keyboard(database.get_user(message.from_user.id)))
+        return
+
     diff = round(weight - prev_weight, 1)
     if diff <= -0.1:
         text = random.choice(WEIGHT_DOWN).format(diff=f"{abs(diff):g}".replace(".", ","))
@@ -658,6 +666,25 @@ SUMMARY_FALLBACKS = {
 SUMMARY_ACCENTS = ("белок", "вода", "ритм", "лёгкость", "завтра")
 
 
+_PROFILE_QUESTIONS = {
+    "gender": "🐾 Для расчётов мне нужно знать твой пол. Напиши <b>М</b> или <b>Ж</b>.",
+    "height": "А какой у тебя рост в см? (например, 170)",
+    "weight": "Теперь вес в кг — можно с дробной частью (например, 70.5).",
+    "lifestyle": ("Как обычно проходит твой день?\n"
+                  "1️⃣ Больше сижу (работа за компьютером, машина)\n"
+                  "2️⃣ Двигаюсь умеренно (прогулки, домашние дела)\n"
+                  "3️⃣ Много двигаюсь (активная работа, спорт)\n\n"
+                  "Напиши 1, 2 или 3. 💚"),
+}
+_PROFILE_STEPS = {"gender": 4, "height": 5, "weight": 6, "lifestyle": 7}
+
+
+def _missing_profile(user) -> list:
+    if not user:
+        return ["gender", "height", "weight", "lifestyle"]
+    return [f for f in ("gender", "height", "weight", "lifestyle") if not user.get(f)]
+
+
 async def _send_day_summary(message: types.Message, user_id: int):
     user = database.get_user(user_id)
     today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3))
@@ -668,8 +695,25 @@ async def _send_day_summary(message: types.Message, user_id: int):
         await message.answer("Сегодня ты еще ничего не записывал. Присылай, что съел!")
         return
 
-    norms = _calc_norms(user)
+    missing = _missing_profile(user)
     day_cal = int(summary['calories']) if summary else 0
+    if missing:
+        day_prot = summary['protein'] if summary else 0
+        day_fat = summary['fat'] if summary else 0
+        day_carb = summary['carbs'] if summary else 0
+        _pending_profile_ask.add(user_id)
+        await message.answer(
+            f"🐾 <b>Твои итоги дня:</b>\n"
+            f"🔥 Калории: {day_cal} ккал\n"
+            f"🥩 Белок: {day_prot:g} г\n"
+            f"🍞 Жиры: {day_fat:g} г · Углеводы: {day_carb:g} г\n"
+            f"💧 Жидкость: {liquid_total} мл\n\n"
+            "Пока не хватает данных профиля (пол, рост, вес, активность), поэтому не берусь оценивать день — "
+            "иначе цифры будут неточными. Заполним? Напиши «да».",
+            reply_markup=_main_menu_keyboard(user))
+        return
+
+    norms = _calc_norms(user)
     day_prot = summary['protein'] if summary else 0
     day_fat = summary['fat'] if summary else 0
     day_carb = summary['carbs'] if summary else 0
@@ -1057,6 +1101,19 @@ async def _handle_message_locked(message: types.Message):
             await message.answer("Хорошо, оставил нормы как есть. 💚", reply_markup=_main_menu_keyboard(user))
             return
         _pending_weight_recalc.pop(user_id)
+
+    if user_id in _pending_profile_ask:
+        low = text.strip().lower()
+        if low in ("да", "ага", "угу", "давай", "конечно", "ок"):
+            _pending_profile_ask.discard(user_id)
+            database.set_step(user_id, 4)
+            await message.answer(_PROFILE_QUESTIONS["gender"])
+            return
+        if low in ("нет", "не", "потом", "не сейчас"):
+            _pending_profile_ask.discard(user_id)
+            await message.answer("Хорошо, пока просто записываем без оценки. Когда захочешь — нажми «Итоги дня» и скажи «да». 💚")
+            return
+        _pending_profile_ask.discard(user_id)
 
     step = user['survey_step']
     if step < 10:
