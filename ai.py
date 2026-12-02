@@ -293,6 +293,18 @@ _DAIRY_FAT = (
     "сливки", "сыр", "мацони", "тан", "катык", "снежок", "сгущенк", "творожный сыр",
 )
 FAT_QUESTION = "Какая жирность — например 1%, 2,5%, 3,2% или 5%?"
+
+
+def fat_question(text: str) -> str:
+    """Жирность спрашиваем про конкретный продукт, а не «вообще»."""
+    low = (text or "").lower().replace("ё", "е")
+    if "сметан" in low:
+        return "Какая сметана по жирности — 10%, 15%, 20% или 25%?"
+    if "сливк" in low:
+        return "Какая жирность сливок — 10%, 20% или 33%?"
+    if "творог" in low:
+        return "Какая жирность творога — 0%, 5%, 9% или 18%?"
+    return FAT_QUESTION
 PORTION_AND_FAT_QUESTION = "Сколько грамм и какая жирность? Например: «200 г, 2,5%»"
 PORTION_AND_FAT_QUESTION_LIQUID = "Сколько миллилитров и какая жирность? Например: «250 мл, 4%»"
 
@@ -371,6 +383,9 @@ def ensure_questions(text: str, questions: list) -> list:
         else:
             questions = [portion_question(text)] + questions
 
+    if any("жирност" in q.lower() for q in questions) and "сметан" in low:
+        questions = [fat_question(text) if "жирност" in q.lower() else q for q in questions]
+
     recipe = needs_recipe_question(text, questions)
     # рецептные блюда и так запечённые — вопрос про способ приготовления им не нужен
     if not recipe and needs_cooking_question(text, questions) and len(questions) < 3:
@@ -389,7 +404,7 @@ def ensure_questions(text: str, questions: list) -> list:
     if needs_fat_question(text, questions):
         if has_portion(text):
             if len(questions) < 3:
-                questions = questions + [FAT_QUESTION]
+                questions = questions + [fat_question(text)]
         else:
             # «сметана 20» — 20 это граммы или проценты? спрашиваем про оба числа сразу
             questions = [q for q in questions if not _WEIGHT_Q.search(q) and "скольк" not in q.lower()]

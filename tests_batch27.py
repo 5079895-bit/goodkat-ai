@@ -81,6 +81,9 @@ async def main():
     check("суп: без вопроса про приготовление", not bot.ai.needs_cooking_question("суп с курицей", []))
     check("котлета: вопрос про приготовление остаётся", bot.ai.needs_cooking_question("котлета", []))
     check("правило добавок в промпте", "380–430" in bot.ai.FOOD_RULES, "нет правила")
+    check("жирность спрашивают про сметану", "сметана" in bot.ai.fat_question("борщ со сметаной").lower())
+    check("жирность творога — про творог", "творога" in bot.ai.fat_question("творог 200").lower())
+    check("жирность молока — общий вопрос", "1%" in bot.ai.fat_question("кефир"))
 
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")
