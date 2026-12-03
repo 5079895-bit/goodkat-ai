@@ -261,16 +261,72 @@ def _drink_fields(text: str, kind: str):
     elif kind == "compote":
         fields.append("sugar")
         qs.append("Сладкий или без сахара?")
+    elif any(w in low for w in COFFEE_MILK_WORDS):
+        # кофе с молоком: сколько молока и какое оно — до вопроса про сахар
+        if not ai._milk_amount_given(low):
+            fields.append("milk_amount")
+            qs.append("Сколько в нём молока — миллилитров или ложек?")
+        fields.append("milk")
+        qs.append("Какое молоко — обычное, растительное или безлактозное, и какой жирности?")
+        fields.append("sugar")
+        if "сахар" in low:
+            qs.append("Сколько сахара — ложек или граммов?")
+        else:
+            qs.append("С сахаром или без? Если с сахаром — сколько ложек или граммов?")
     else:
         fields.append("sugar")
         if "сахар" in low:
             qs.append("Сколько сахара — ложек или граммов?")
         else:
             qs.append("С сахаром или без? Если с сахаром — сколько ложек или граммов?")
-        if any(w in low for w in COFFEE_MILK_WORDS):
-            fields.append("milk")
-            qs.append("Какое молоко — обычное, обезжиренное или безлактозное?")
-    return fields[:3], qs[:3]
+    return fields[:4], qs[:4]
+
+
+def _coffee_milk_nutrition(details: str, vol: int):
+    """Кофе с молоком считаем сами: чёрный кофе + молоко по жирности (+ сахар)."""
+    low = (details or "").lower().replace("ё", "е")
+    if "кофе" not in low or "молок" not in low:
+        return None
+    m_ml = re.search(r"молока\s*(\d+(?:[.,]\d+)?)\s*мл", low)
+    milk_ml = float(m_ml.group(1).replace(",", ".")) if m_ml else 50.0
+    if "без молока" in low:
+        milk_ml = 0.0
+    vol = int(vol or 0) or 300
+    milk_ml = min(milk_ml, vol)
+    fat = None
+    mf = re.search(r"(\d+(?:[.,]\d+)?)\s*%", low)
+    if mf:
+        fat = float(mf.group(1).replace(",", "."))
+    plant = any(w in low for w in ("растительн", "овсян", "миндальн", "соев", "кокосов", "безлактоз"))
+    if fat is not None:
+        kcal100 = 33 + fat * 8
+        prot100, fat100, carb100 = 3.0, fat, 4.7
+    elif plant:
+        kcal100, prot100, fat100, carb100 = 50, 1.0, 2.5, 6.5
+    else:
+        kcal100, prot100, fat100, carb100 = 52, 3.0, 2.5, 4.7  # обычное 2,5% по умолчанию
+
+    k = milk_ml / 100.0
+    calories = 2.0 * (vol - milk_ml) / 100.0 + kcal100 * k
+    protein = prot100 * k
+    fat_g = fat100 * k
+    carbs = carb100 * k
+
+    m_sug = re.search(r"сахар[а]?\s*(\d+(?:[.,]\d+)?)\s*(г|гр|грамм|ч\.?\s*л|ложк\w*)", low)
+    sugar_g = 0.0
+    if m_sug:
+        n = float(m_sug.group(1).replace(",", "."))
+        sugar_g = n if m_sug.group(2).startswith(("г", "гр", "грамм")) else n * 4
+        calories += sugar_g * 4
+        carbs += sugar_g
+
+    fat_txt = f" {fat:g}%" if fat is not None else (" растительное" if plant else "")
+    dish = f"Кофе с молоком{fat_txt}"
+    if sugar_g:
+        dish += f", сахар {sugar_g:g} г"
+    return {"dish": dish, "weight": vol, "calories": int(round(calories)),
+            "protein": round(protein, 1), "fat": round(fat_g, 1), "carbs": round(carbs, 1),
+            "is_liquid": True, "ml": vol}
 
 
 def _parse_drink_answer(field: str, answer: str, kind: str) -> str:
@@ -320,6 +376,24 @@ def _parse_drink_answer(field: str, answer: str, kind: str) -> str:
         if bare:
             return f"сахар {bare.group(1)} ч.л."
         return "без сахара"
+
+    if field == "milk_amount":
+        if any(w in a for w in ("не знаю", "незнаю", "на глаз", "как обычно")):
+            return "молока примерно 50 мл"
+        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(ложк\w*|ст\.?\s*л|ч\.?\s*л|мл|л)", a)
+        if m:
+            n = float(m.group(1).replace(",", ".")); unit = m.group(2)
+            if unit.startswith(("ложк", "ст")):
+                return f"молока {int(round(n * 15))} мл"
+            if unit.startswith("ч"):
+                return f"молока {int(round(n * 5))} мл"
+            if unit.startswith("л"):
+                return f"молока {int(round(n * 1000))} мл"
+            return f"молока {int(round(n))} мл"
+        bare = re.search(r"\b(\d{1,4})\b", a)
+        if bare:
+            return f"молока {int(bare.group(1))} мл"
+        return ""
 
     if field == "milk":
         if any(w in a for w in ("безлактоз", "овсян", "миндальн", "соев", "растительн", "кокосов")):
@@ -658,10 +732,11 @@ def _normalize(text: str) -> str:
 
 SUMMARY_FALLBACKS = {
     "little": "Записано пока немного — по таким данным сложно оценить день целиком. Это нормально: допиши, что ещё было, и картина сложится. 💚",
-    "under": "День вышел легче обычного. Если это не задумано — можно спокойно добрать еды и белка, без спешки. 💚",
-    "loss": "Хороший день: ты уложился в свою норму без надрыва. Продолжаем в том же духе. 💚",
-    "support": "Чуть плотнее обычного, но это в пределах, вес не пойдёт вверх. Завтра спокойно продолжаем худеть. 💚",
-    "over": "Бывает. Один день ничего не решает — завтра вернёмся к обычному режиму, без откатов и запретов. 💚",
+    "little": "Записей пока мало — оценивать день не берусь. Если что-то ещё было, спокойно допиши. 💚",
+    "loss": "Хороший день: ты в своём диапазоне, без надрыва. Продолжаем мягко. 💚",
+    "between": "Чуть плотнее, чем для снижения, но это нормально: продолжаем худеть, просто не так быстро. 💚",
+    "support": "Достойный результат: при таком подходе вес точно не набирается. 💚",
+    "over": "Это результаты одного дня. Завтра вернёмся к привычному порядку — без вины и запретов. 💚",
 }
 SUMMARY_ACCENTS = ("белок", "вода", "ритм", "лёгкость", "завтра")
 
@@ -722,10 +797,10 @@ async def _send_day_summary(message: types.Message, user_id: int):
     little_limit = 1500 if (user.get('gender') or 'Ж') == 'М' else 1300
     if day_cal < little_limit:
         stage = "little"
-    elif day_cal < norms['loss_low']:
-        stage = "under"
     elif day_cal <= norms['loss_high']:
         stage = "loss"
+    elif day_cal < norms['support_low']:
+        stage = "between"
     elif day_cal <= norms['support_high']:
         stage = "support"
     else:
@@ -1978,8 +2053,22 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
 
         _pending_clarification.pop(user_id, None)
         details = ", ".join([pending["original_text"]] + [a for a in pending["answers"] if a])
+        # вес напитка — общий объём, молоко входит внутрь, а не отдельным весом
+        vols = []
+        for i, src in enumerate([pending.get("original_text", "")] + list(pending.get("answers", []))):
+            low_src = (src or "").lower()
+            for mvol in re.finditer(r"(\d+(?:[.,]\d+)?)\s*(мл|л)\b", low_src):
+                n = float(mvol.group(1).replace(",", "."))
+                vols.append(int(round(n * 1000)) if mvol.group(2) == "л" else int(round(n)))
+            if i == 0 and not vols:
+                bare = re.search(r"(?<!\d)(\d{2,4})(?!\d)", low_src)
+                if bare:
+                    vols.append(int(bare.group(1)))  # «кофе с молоком 300» — это мл
+        vol = max(vols) if vols else None
+        if vol:
+            details += f"; общий объём {vol} мл, вес порции {vol} г (молоко входит в объём)"
         await message.answer(f"Понял. Секунду, считаю «{_esc(pending['dish'])}»...")
-        food_data = await _ai(ai.calculate_nutrition, pending["dish"], details)
+        food_data = _coffee_milk_nutrition(details, vol) or await _ai(ai.calculate_nutrition, pending["dish"], details)
         if not food_data or food_data.get("calories") is None:
             await message.answer("Не смог посчитать. Попробуй написать иначе.")
             return

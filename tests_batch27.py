@@ -85,6 +85,23 @@ async def main():
     check("жирность творога — про творог", "творога" in bot.ai.fat_question("творог 200").lower())
     check("жирность молока — общий вопрос", "1%" in bot.ai.fat_question("кефир"))
 
+    # 7. кофе с молоком: всего → молоко → какое молоко → сахар, без трёх вопросов про объём
+    check("кофе: вопрос про молоко, не про объём", "молока" in bot._drink_fields("кофе с молоком 300", "other")[1][0].lower())
+    check("кофе: объём не спрашивают повторно", "volume" not in bot._drink_fields("кофе с молоком 300", "other")[0], bot._drink_fields("кофе с молоком 300", "other")[0])
+    check("кофе: всего 4 вопроса максимум", len(bot._drink_fields("кофе с молоком 300", "other")[1]) == 3)
+    check("кофе: 50 мл молока парсится", bot._parse_drink_answer("milk_amount", "50 мл", "other") == "молока 50 мл")
+    check("кофе: 2 ложки = 30 мл", bot._parse_drink_answer("milk_amount", "2 ложки", "other") == "молока 30 мл")
+
+    # 8. расчёт кофе с молоком считаем сами
+    c1 = bot._coffee_milk_nutrition("кофе с молоком 300, молока 50 мл, обычное молоко 2,5%, без сахара", 300)
+    check("кофе: вес = общий объём", c1 and c1["weight"] == 300, c1)
+    check("кофе: 300 + 50 мл 2,5% ≈ 32 ккал", c1 and c1["calories"] == 32, c1)
+    c2 = bot._coffee_milk_nutrition("кофе с молоком 300, молока 100 мл, растительное молоко", 300)
+    check("кофе на растительном ≈ 54 ккал", c2 and c2["calories"] == 54, c2)
+    c3 = bot._coffee_milk_nutrition("кофе с молоком 250, молока 50 мл, обычное 2,5%, сахар 1 ч.л.", 250)
+    check("кофе с сахаром: +16 ккал", c3 and c3["calories"] == 46, c3)
+    check("не кофе — не берёмся", bot._coffee_milk_nutrition("чай с молоком 300, молока 50", 300) is None)
+
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")
     for n in bad: print("  ✗", n)
