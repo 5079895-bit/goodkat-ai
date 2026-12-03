@@ -72,6 +72,9 @@ SYSTEM_BASE = """Ты — Добрый Кот, помощник по питан�
 - Не задавай больше одного уточняющего вопроса за раз."""
 
 
+_STANDARD_KEYS = sorted(list(STANDARDS) + list(SIZE_MIDDLE), key=len, reverse=True)
+
+
 def standard_portion(dish: str) -> str:
     """Подсказка для ИИ, когда человек ответил «не знаю».
 
@@ -80,7 +83,7 @@ def standard_portion(dish: str) -> str:
     Теперь мы подставляем реальный вес из справочника.
     """
     low = (dish or "").lower().replace("ё", "е")
-    for name in sorted(list(STANDARDS) + list(SIZE_MIDDLE), key=len, reverse=True):
+    for name in _STANDARD_KEYS:
         key = name.replace("ё", "е")
         if key in low:
             if name in STANDARDS:
@@ -196,19 +199,26 @@ def _ask(prompt: str, *, temperature: float = 0.1, json_mode: bool = False,
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
-    response = client.chat.completions.create(**kwargs)
-    return response.choices[0].message.content
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except TypeError:
+        # другой провайдер не знает extra_body — повторяем без него
+        kwargs.pop("extra_body", None)
+        response = client.chat.completions.create(**kwargs)
+    if not getattr(response, "choices", None):
+        logger.warning("ИИ вернул пустой ответ (choices)")
+        return None
+    message = response.choices[0].message
+    content = getattr(message, "content", None)
+    if not content:
+        logger.warning("ИИ вернул пустой content")
+        return None
+    return content
 
 
 # ============================================================
 # 1. КОНСУЛЬТАНТ: Что нам нужно спросить у человека?
 # ============================================================
-_PORTION_RE = re.compile(
-    r"\d+\s*(?:г|гр|грамм\w*|мл|л|литр\w*|шт|штук\w*)\b"
-    r"|\b\d{2,}\b"
-    r"|стакан|чашк|кружк|бокал|тарелк|порци|ломт|куск|ложк|половин|пол-?литра",
-    re.IGNORECASE,
-)
 _LIQUID_HINTS = (
     "кефир", "молоко", "вода", "сок", "компот", "морс", "кисель", "чай", "кофе",
     "капучино", "латте", "раф", "американо", "эспрессо", "кола", "пепси", "фанта",
@@ -263,7 +273,6 @@ _READY_WORDS = (
     "тушенк", "паштет", "колбас", "сосиск", "ветчин", "бекон",
     "жарен", "варён", "варен", "запеч", "пару", "гриль", "готов",
 )
-WINE_STEMS = ("вин", "шампанск", "просекко", "игрист", "портвейн", "кагор", "сангри")
 WINE_QUESTION = "Какое вино — сухое, полусухое или сладкое (десертное)?"
 
 
@@ -278,12 +287,6 @@ def needs_wine_question(text: str, questions: list) -> bool:
     return not any("вино" in q.lower() for q in (questions or []))
 
 
-RECIPE_MARKERS = (
-    "по-французски", "по французски", "по-домашнему", "по домашнему", "по-киевски", "по киевски",
-    "по-гавайски", "по-тайски", "по-мексикански", "по-гречески", "по-деревенски",
-    "карбонара", "болоньезе", "оливье", "цезарь", "под шубой", "жульен", "жюльен",
-    "гавайск", "терiyaki", "терияки",
-)
 RECIPE_QUESTION = "Это запечённое блюдо с сыром и майонезом или без? (обычно «по-французски» — с ними)"
 
 COOKING_QUESTION = "Как приготовлено — сырое, варёное, на пару, жареное или запечённое?"
@@ -311,6 +314,8 @@ PORTION_AND_FAT_QUESTION_LIQUID = "Сколько миллилитров и ка
 
 
 def needs_fat_question(text: str, questions: list) -> bool:
+    # «сметана 20» без запятой не считаем жирностью: число может быть граммами.
+    # Такой ответ разбирает bot._parse_fat по контексту вопроса.
     """Молочные продукты: жирность сильно меняет калории — спрашиваем, если не названа."""
     low = (text or "").lower().replace("ё", "е")
     if not any(w in low for w in _DAIRY_FAT):
@@ -362,12 +367,6 @@ def needs_cooking_question(text: str, questions: list) -> bool:
 def _coffee_with_milk(low: str) -> bool:
     coffee = any(w in low for w in ("кофе", "капучино", "латте", "флэт уайт", "флэт-уайт", "раф"))
     return coffee and "молок" in low
-
-
-def milk_tail(low: str) -> str:
-    """Кусок текста после последнего «молоко/молока» — там ищем количество."""
-    ms = list(re.finditer(r"молок[ао](?![а-я])", low or ""))
-    return low[ms[-1].end():] if ms else ""
 
 
 def milk_amount(low: str):
@@ -480,9 +479,9 @@ def get_questions_for_ai(user_text: str) -> dict:
    НО: если количество (граммы, мл, штуки) не названо — вопрос про порцию обязателен, даже для однозначных блюд. «кефир» → «Сколько примерно мл?», «котлета» → «Сколько примерно грамм?». Никогда не подставляй стандартную порцию молча.
 5. НИКОГДА не спрашивай то, что не меняет КБЖУ: калибр яйца, «вкрутую или всмятку», сорт чая, пропорции пенки, «мл или граммы».
 6. Вопросы бот задаст по очереди, по одному. Три — предел. Если сомневаешься, нужен ли вопрос — не задавай.
-5. Если человек назвал вид («борщ», а не «суп») — не спрашивай «какой суп».
-6. По умолчанию: кофе с молоком — обычное молоко 2,5%; сахар в напитках — 0, если не сказано обратное; яйцо 55 г, банан 120 г, сосиска 50 г, котлета 80 г, пельмень 12 г, блин 50 г.
-7. Если всё понятно — верни пустой список вопросов. Пустой список лучше лишнего вопроса.
+7. Если человек назвал вид («борщ», а не «суп») — не спрашивай «какой суп».
+8. По умолчанию: кофе с молоком — обычное молоко 2,5%; сахар в напитках — 0, если не сказано обратное; яйцо 55 г, банан 120 г, сосиска 50 г, котлета 80 г, пельмень 12 г, блин 50 г.
+9. Если всё понятно — верни пустой список вопросов. Пустой список лучше лишнего вопроса.
 
 Отвечай СТРОГО в формате JSON:
 {{
@@ -538,8 +537,16 @@ def split_components(user_text: str) -> list:
 # ============================================================
 # 2. СЧЕТЧИК: Финальный подсчет КБЖУ
 # ============================================================
+MAX_QUESTIONS = 3
+MIN_BARE_WEIGHT = 30
+
+
 def _explicit_amount(text: str):
-    """Явно названное количество: «150 г», «250 мл», «300». Жирность («2,5») не в счёт."""
+    """Явно названное количество: «150 г», «250 мл», «300». Жирность («2,5») не в счёт.
+
+    Берём первое совпадение: для составных напитков («кофе 300 мл, молока 50 мл»)
+    объём считает отдельная ветка coffee_milk, сюда такие тексты не доходят.
+    """
     low = (text or "").lower()
     # у текста с этикеткой несколько «г» — это КБЖУ на 100 г, а не вес порции.
     # Вес порции в таких случаях берём отдельно (см. calculate_from_label).
@@ -555,7 +562,7 @@ def _explicit_amount(text: str):
         return float(m.group(1).replace(",", ".")), "г"
     # без единиц весом считаем только правдоподобное количество (не «2 яйца»)
     m = re.search(r"\b(\d{2,4})\b", low)
-    if m and int(m.group(1)) >= 30:
+    if m and int(m.group(1)) >= MIN_BARE_WEIGHT:
         return float(m.group(1)), None
     return None, None
 
@@ -734,7 +741,8 @@ def _shrink_image(file_path: str, max_side: int = 1280, quality: int = 85):
             ratio = max_side / max(width, height)
             if ratio < 1:
                 img = img.resize((int(width * ratio), int(height * ratio)), Image.LANCZOS)
-            out_path = file_path + ".small.jpg"
+            import tempfile
+            out_path = os.path.join(tempfile.mkdtemp(prefix="gk_img_"), "small.jpg")
             img.convert("RGB").save(out_path, "JPEG", quality=quality, optimize=True)
             return out_path, "image/jpeg", True
     except Exception:
@@ -792,7 +800,7 @@ def analyze_photo(file_path):
         ))
 
         content = _ask_messages(messages)
-        logger.info("Модель увидела: %s", content)
+        logger.debug("Модель увидела: %s", content)
 
         is_food = False
         is_compound = False
@@ -814,8 +822,6 @@ def analyze_photo(file_path):
                 is_compound = low.split(":", 1)[1].strip().startswith("да")
             elif low.startswith("уверенность:"):
                 confident = not low.split(":", 1)[1].strip().startswith("нет")
-            elif low.startswith("название:"):
-                name = line.split(":", 1)[1].strip().strip("«»\"")
             elif low.startswith("описание:"):
                 description = line.split(":", 1)[1].strip()
 
@@ -840,14 +846,18 @@ def analyze_photo(file_path):
 def _ask_messages(messages, *, temperature: float = 0.1, max_tokens: int = 900) -> str:
     if not messages or messages[0].get("role") != "system":
         messages = [{"role": "system", "content": SYSTEM_BASE}] + messages
-    response = client.chat.completions.create(
-        model=VISION_MODEL,
-        messages=messages,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        extra_body={"thinking": {"type": "disabled"}},
-    )
-    return response.choices[0].message.content or ""
+    kwargs = dict(model=VISION_MODEL, messages=messages,
+                  temperature=temperature, max_tokens=max_tokens,
+                  extra_body={"thinking": {"type": "disabled"}})
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except TypeError:
+        kwargs.pop("extra_body", None)
+        response = client.chat.completions.create(**kwargs)
+    if not getattr(response, "choices", None):
+        logger.warning("ИИ вернул пустой ответ на фото")
+        return ""
+    return (getattr(response.choices[0].message, "content", None) or "")
 
 
 # ============================================================
@@ -865,7 +875,7 @@ def analyze_menu_photo(file_path):
         ))
 
         content = _ask_messages(messages, max_tokens=1200)
-        logger.info("Модель увидела меню: %s", content)
+        logger.debug("Модель увидела меню: %s", content)
 
         is_menu = False
         description = ""
@@ -874,8 +884,6 @@ def analyze_menu_photo(file_path):
             low = line.lower()
             if low.startswith("меню:"):
                 is_menu = low.split(":", 1)[1].strip().startswith("да")
-            elif low.startswith("название:"):
-                name = line.split(":", 1)[1].strip().strip("«»\"")
             elif low.startswith("описание:"):
                 description = line.split(":", 1)[1].strip()
 

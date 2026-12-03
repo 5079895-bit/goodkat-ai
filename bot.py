@@ -3,6 +3,7 @@ import logging
 import random
 import os
 import re
+import tempfile
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, types, F
@@ -15,6 +16,9 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 import database
 import ai
+
+# фото складываем во временную папку, а не в рабочий каталог
+_downloads_dir = os.path.join(tempfile.gettempdir(), "goodkat_photos")
 
 load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
@@ -461,7 +465,15 @@ def _fix_menu_variant(v):
     out = dict(v)
     out["items"] = kept
     out["dish"] = " + ".join(str(i.get("name") or "") for i in kept)
-    out["calories"] = sum(int(float(i.get("calories") or 0)) for i in kept)
+    old_cal = float(v.get("calories") or 0)
+    new_cal = sum(float(i.get("calories") or 0) for i in kept)
+    out["calories"] = int(round(new_cal))
+    # позиции не хранят БЖУ — масштабируем суммарные, чтобы данные не расходились
+    if old_cal > 0:
+        k = new_cal / old_cal
+        for f in ("protein", "fat", "carbs"):
+            if v.get(f) is not None:
+                out[f] = round(float(v.get(f) or 0) * k, 1)
     return out
 
 def _zone_choice(raw: str):
@@ -473,11 +485,11 @@ def _zone_choice(raw: str):
         return "yellow"
     if t in ("3", "третий", "третье", "третья"):
         return "red"
-    if any(w in t for w in ("зелен", "🌱", "похуден", "худеть")):
+    if any(w in t for w in ("зелен", "похуден", "худеть")):
         return "green"
-    if any(w in t for w in ("желт", "🌿", "поддерж")):
+    if any(w in t for w in ("желт", "поддерж")):
         return "yellow"
-    if any(w in t for w in ("красн", "🍃", "праздник", "поплотнее")):
+    if any(w in t for w in ("красн", "праздник", "поплотнее")):
         return "red"
     return None
 
@@ -555,7 +567,6 @@ def _quick_details(text: str):
 
     # единицы нет: для напитков это мл, для штучных — штуки, иначе граммы
     if key in _LIQUID_NAMES:
-        raw_num = match.group("num")
         # «2,5» без единицы — это жирность, а не объём; «0,5» — пол-литра
         if "%" in low:
             return None
@@ -734,7 +745,6 @@ def _normalize(text: str) -> str:
     return t
 
 SUMMARY_FALLBACKS = {
-    "little": "Записано пока немного — по таким данным сложно оценить день целиком. Это нормально: допиши, что ещё было, и картина сложится. 💚",
     "little": "Записей пока мало — оценивать день не берусь. Если что-то ещё было, спокойно допиши. 💚",
     "loss": "Хороший день: ты в своём диапазоне, без надрыва. Продолжаем мягко. 💚",
     "between": "Чуть плотнее, чем для снижения, но это нормально: продолжаем худеть, просто не так быстро. 💚",
@@ -754,7 +764,6 @@ _PROFILE_QUESTIONS = {
                   "3️⃣ Много двигаюсь (активная работа, спорт)\n\n"
                   "Напиши 1, 2 или 3. 💚"),
 }
-_PROFILE_STEPS = {"gender": 4, "height": 5, "weight": 6, "lifestyle": 7}
 
 
 def _missing_profile(user) -> list:
@@ -1062,15 +1071,12 @@ async def cmd_reset_test(message: types.Message):
     if not database.get_user(user_id):
         await message.answer("Сначала /start.")
         return
-    conn = database._connect()
-    cursor = conn.cursor()
-    cursor.execute('DELETE FROM food_log WHERE user_id = ?', (user_id,))
-    cursor.execute('DELETE FROM water_log WHERE user_id = ?', (user_id,))
-    cursor.execute('DELETE FROM weight_log WHERE user_id = ?', (user_id,))
-    now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    cursor.execute('UPDATE users SET week = 1, created_at = ?, last_norms_update = ? WHERE user_id = ?', (now_str, now_str, user_id))
-    conn.commit()
-    conn.close()
+    try:
+        database.reset_test(user_id)
+    except Exception:
+        logger.exception("reset_test: сброс пользователя %s не удался", user_id)
+        await message.answer("Не смог сбросить — попробуй ещё раз.")
+        return
     database.set_step(user_id, 10)
     _help_mode.discard(user_id)
     _help_waiting_answer.discard(user_id)
@@ -1326,6 +1332,7 @@ async def _show_norms_and_finish(message: types.Message, user_id: int):
 THANKS_WORDS = ("спасибо", "благодарю", "спс", "thanks")
 GREET_WORDS = ("привет", "здравствуй", "хай", "добрый день", "добрый вечер", "доброе утро")
 BYE_WORDS = ("пока", "до свидания", "до встречи", "бай")
+_SMALLTALK_WORDS = THANKS_WORDS + GREET_WORDS + BYE_WORDS
 OK_WORDS = ("ок", "окей", "хорошо", "понял", "поняла", "ясно", "ага", "угу")
 
 def _word_hit(text: str, words) -> bool:
@@ -1378,6 +1385,12 @@ def _component_questions(comp: str, ai_questions: list) -> list:
 
 async def _handle_work(message, user_id, text):
     text_lower = text.lower().strip()
+    # любая кнопка сбрасывает «ожидание цифры», иначе вода съест следующее блюдо
+    if text in _CONTROL_BUTTONS:
+        if text != BTN_WATER:
+            _pending_water.discard(user_id)
+        if text != BTN_WEIGHT:
+            _pending_weight.discard(user_id)
     user = database.get_user(user_id)
     today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3))
 
@@ -1390,8 +1403,8 @@ async def _handle_work(message, user_id, text):
                 await message.answer("Вижу фото меню. Исследую, разбираю на молекулы... 🐾")
                 photo = message.photo[-1]
                 file = await bot.get_file(photo.file_id)
-                os.makedirs("downloads", exist_ok=True)
-                file_path = f"downloads/{photo.file_id}.jpg"
+                os.makedirs(_downloads_dir, exist_ok=True)
+                file_path = os.path.join(_downloads_dir, f"{photo.file_id}.jpg")
                 try:
                     await bot.download_file(file.file_path, file_path)
                     photo_result = await _ai(ai.analyze_menu_photo, file_path)
@@ -1407,6 +1420,7 @@ async def _handle_work(message, user_id, text):
                     await message.answer("🐾 Прости, не разобрал фото, пришли ещё раз или напиши что съел — я запишу 💚")
                     return
                 text = menu_desc
+                text_lower = text.lower().strip()
             else:
                 await message.answer("Смотрю меню, ищу, что подойдёт под твои цифры... 🐾")
 
@@ -1750,7 +1764,7 @@ async def _handle_work(message, user_id, text):
         return
 
     if user_id in _pending_clarification:
-        if _word_hit(text_lower, THANKS_WORDS + GREET_WORDS + BYE_WORDS):
+        if _word_hit(text_lower, _SMALLTALK_WORDS):
             _pending_clarification.pop(user_id, None)
             service = _service_reply(text_lower)
             if service: await message.answer(service); return
@@ -2240,8 +2254,8 @@ async def _handle_photo(message, user_id, caption=None):
     await message.answer("Смотрю на фото...")
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
-    os.makedirs("downloads", exist_ok=True)
-    file_path = f"downloads/{photo.file_id}.jpg"
+    os.makedirs(_downloads_dir, exist_ok=True)
+    file_path = os.path.join(_downloads_dir, f"{photo.file_id}.jpg")
 
     try:
         await bot.download_file(file.file_path, file_path)
