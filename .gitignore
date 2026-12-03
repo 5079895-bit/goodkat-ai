@@ -24,3 +24,13 @@ repro.py
 test_food.jpg
 *.zip
 vendor
+
+# тесты и служебные скрипты — только локально
+tests*.py
+probe_*.py
+suite*.py
+retest_*.py
+test_*.py
+verify.py
+ai_live.py
+suite50_results.json
