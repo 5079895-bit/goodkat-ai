@@ -290,28 +290,41 @@ def _drink_fields(text: str, kind: str):
 
 
 def _coffee_milk_nutrition(details: str, vol: int):
-    """Кофе с молоком считаем сами: чёрный кофе + молоко по жирности (+ сахар)."""
+    """Кофейные напитки считаем сами: кофе/эспрессо + молоко по жирности (+ сахар, сироп)."""
     low = (details or "").lower().replace("ё", "е")
-    if "кофе" not in low or "молок" not in low:
+    if not any(w in low for w in ("кофе", "капучино", "латте", "раф", "флэт", "американо", "эспрессо")):
         return None
+
+    vol = int(vol or 0) or 250
+    black = any(w in low for w in ("черн", "американо", "эспрессо")) or "без молока" in low
+
     _m = ai.milk_amount(low)
-    milk_ml = _m if _m is not None else 50.0
-    if "без молока" in low:
+    if black:
         milk_ml = 0.0
-    vol = int(vol or 0) or 300
-    milk_ml = min(milk_ml, vol)
+    elif _m is not None:
+        milk_ml = _m
+    elif "капучино" in low:
+        milk_ml = vol * 0.5
+    elif any(w in low for w in ("латте", "раф", "флэт")):
+        milk_ml = vol * 0.65
+    else:
+        milk_ml = min(50.0, vol)  # кофе с молоком «как обычно» — ложка-две
+    milk_ml = max(0.0, min(milk_ml, vol))
+
     fat = None
     mf = re.search(r"(\d+(?:[.,]\d+)?)\s*%", low)
     if mf:
         fat = float(mf.group(1).replace(",", "."))
     plant = any(w in low for w in ("растительн", "овсян", "миндальн", "соев", "кокосов", "безлактоз"))
-    if fat is not None:
+    if milk_ml <= 0:
+        kcal100 = prot100 = fat100 = carb100 = 0.0
+    elif fat is not None:
         kcal100 = 33 + fat * 8
         prot100, fat100, carb100 = 3.0, fat, 4.7
     elif plant:
         kcal100, prot100, fat100, carb100 = 50, 1.0, 2.5, 6.5
     else:
-        kcal100, prot100, fat100, carb100 = 52, 3.0, 2.5, 4.7  # обычное 2,5% по умолчанию
+        kcal100, prot100, fat100, carb100 = 52, 3.0, 2.5, 4.7
 
     k = milk_ml / 100.0
     calories = 2.0 * (vol - milk_ml) / 100.0 + kcal100 * k
@@ -327,8 +340,30 @@ def _coffee_milk_nutrition(details: str, vol: int):
         calories += sugar_g * 4
         carbs += sugar_g
 
-    fat_txt = f" {fat:g}%" if fat is not None else (" растительное" if plant else "")
-    dish = f"Кофе с молоком{fat_txt}"
+    syrup = "сироп" in low and "без сиропа" not in low
+    if syrup:
+        calories += 60  # два насоса сиропа
+        carbs += 15
+
+    if "капучино" in low:
+        base = "Капучино"
+    elif "латте" in low:
+        base = "Латте"
+    elif "раф" in low:
+        base = "Раф"
+    elif "флэт" in low:
+        base = "Флэт уайт"
+    elif "американо" in low:
+        base = "Американо"
+    elif "эспрессо" in low:
+        base = "Эспрессо"
+    else:
+        base = "Кофе чёрный" if black else "Кофе с молоком"
+
+    fat_txt = f" {fat:g}%" if (fat is not None and milk_ml > 0) else ""
+    dish = f"{base}{fat_txt}"
+    if syrup:
+        dish += " с сиропом"
     if sugar_g:
         dish += f", сахар {sugar_g:g} г"
     return {"dish": dish, "weight": vol, "calories": int(round(calories)),
@@ -386,7 +421,7 @@ def _parse_drink_answer(field: str, answer: str, kind: str) -> str:
 
     if field == "milk_amount":
         if any(w in a for w in ("не знаю", "незнаю", "на глаз", "как обычно")):
-            return "молока примерно 50 мл"
+            return ""  # количество неизвестно — берём типичное для этого напитка
         m = re.search(r"(\d+(?:[.,]\d+)?)\s*(ложк\w*|ст\.?\s*л|ч\.?\s*л|мл|л)", a)
         if m:
             n = float(m.group(1).replace(",", ".")); unit = m.group(2)
@@ -2318,6 +2353,9 @@ async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today
     carb = food_data.get('carbs', 0) or 0
     weight = food_data.get('weight') or 100
     dish_name = food_data.get('dish') or fallback_dish
+    if dish_name and "%" in dish_name:
+        # «Кефир 2,5% (жирность не указана)» — убираем противоречие
+        dish_name = re.sub(r"\s*\(жирность не указана\)", "", dish_name, flags=re.IGNORECASE)
 
     if not dish_name:
         await message.answer("Похоже, это не еда.")
