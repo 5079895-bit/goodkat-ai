@@ -102,6 +102,11 @@ async def main():
     check("кофе с сахаром: +16 ккал", c3 and c3["calories"] == 46, c3)
     check("не кофе — не берёмся", bot._coffee_milk_nutrition("чай с молоком 300, молока 50", 300) is None)
 
+    # 9. кофе с молоком одним блюдом, без дублей
+    check("кофе 400 + 100 мл = 59 ккал", bot._coffee_milk_nutrition("кофе с молоком 400, молоко 2,5%, 100 мл, без сахара", 400)["calories"] == 59)
+    check("кофе не разбивается на компоненты", bot.ai._coffee_with_milk("кофе с молоком 400, молока 100"))
+    check("кофе с готовой жирностью: только сахар", bot._drink_fields("кофе с молоком 400, молоко 2,5%, 100 мл", "other")[0] == ["sugar"])
+
     bad = [n for n, c in ok if not c]
     print(f"\nИтог: {len(ok)} проверок, провалено {len(bad)}")
     for n in bad: print("  ✗", n)

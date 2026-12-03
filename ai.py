@@ -364,8 +364,33 @@ def _coffee_with_milk(low: str) -> bool:
     return coffee and "молок" in low
 
 
+def milk_tail(low: str) -> str:
+    """Кусок текста после последнего «молоко/молока» — там ищем количество."""
+    ms = list(re.finditer(r"молок[ао](?![а-я])", low or ""))
+    return low[ms[-1].end():] if ms else ""
+
+
+def milk_amount(low: str):
+    """Сколько молока в мл (или None): «молока 100», «100 мл молока», «2 ложки молока»."""
+    low = low or ""
+    m = re.search(r"молок[ао](?![а-я])[^;]{0,20}?(\d+(?:[.,]\d+)?)\s*(ложк\w*|мл|л)", low)
+    if m:
+        n = float(m.group(1).replace(",", ".")); unit = m.group(2)
+        if unit.startswith(("ложк",)):
+            n *= 15
+        elif unit == "л":
+            n *= 1000
+        return n
+    m2 = re.search(r"молок[а](?![а-я])[^;]{0,12}?(\d+(?:[.,]\d+)?)(?!\s*%)", low)
+    if m2:
+        return float(m2.group(1).replace(",", "."))
+    return None
+
+
 def _milk_amount_given(low: str) -> bool:
-    return bool(re.search(r"(молок[оа]\s*\d+|\d+\s*(?:мл|мл\.|ложк\w*)\s*молок)", low))
+    if re.search(r"\d+\s*(?:мл|мл\.|л|ложк\w*)\s*молок", low):
+        return True
+    return milk_amount(low) is not None
 
 
 def coffee_milk_questions(text: str) -> list:

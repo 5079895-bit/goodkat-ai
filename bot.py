@@ -266,8 +266,11 @@ def _drink_fields(text: str, kind: str):
         if not ai._milk_amount_given(low):
             fields.append("milk_amount")
             qs.append("Сколько в нём молока — миллилитров или ложек?")
-        fields.append("milk")
-        qs.append("Какое молоко — обычное, растительное или безлактозное, и какой жирности?")
+        milk_known = bool(re.search(r"\d+(?:[.,]\d+)?\s*%", low)) or any(
+            w in low for w in ("растительн", "овсян", "миндальн", "соев", "кокосов", "безлактоз", "обезжир"))
+        if not milk_known:
+            fields.append("milk")
+            qs.append("Какое молоко — обычное, растительное или безлактозное, и какой жирности?")
         fields.append("sugar")
         if "сахар" in low:
             qs.append("Сколько сахара — ложек или граммов?")
@@ -287,8 +290,8 @@ def _coffee_milk_nutrition(details: str, vol: int):
     low = (details or "").lower().replace("ё", "е")
     if "кофе" not in low or "молок" not in low:
         return None
-    m_ml = re.search(r"молока\s*(\d+(?:[.,]\d+)?)\s*мл", low)
-    milk_ml = float(m_ml.group(1).replace(",", ".")) if m_ml else 50.0
+    _m = ai.milk_amount(low)
+    milk_ml = _m if _m is not None else 50.0
     if "без молока" in low:
         milk_ml = 0.0
     vol = int(vol or 0) or 300
@@ -1772,7 +1775,8 @@ async def _handle_work(message, user_id, text):
 
     await message.answer("Секунду, смотрю...")
 
-    components = await _ai(ai.split_components, text)
+    # кофе с молоком — одно блюдо, не разбиваем на «кофе» и «молоко»
+    components = [text] if ai._coffee_with_milk(text) else await _ai(ai.split_components, text)
     low_text = (text or "").lower().replace("ё", "е")
     mixed_drink = (_has_stem(low_text, SWEET_STEMS)
                    and any(w in low_text for w in ALCOHOL_WORDS))
