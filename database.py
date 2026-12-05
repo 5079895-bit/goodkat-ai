@@ -113,11 +113,33 @@ def init_db():
         ''')
 
         cursor.execute('''
+            CREATE TABLE IF NOT EXISTS meals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                date TEXT,
+                source_type TEXT DEFAULT 'text',
+                created_at TEXT,
+                updated_at TEXT
+            )
+        ''')
+
+        cursor.execute('''
             CREATE TABLE IF NOT EXISTS water_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER,
                 date TEXT,
                 ml INTEGER
+            )
+        ''')
+
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS dialogue_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                ts TEXT,
+                dish TEXT,
+                question TEXT,
+                answer TEXT
             )
         ''')
 
@@ -153,6 +175,9 @@ def init_db():
         add_column("food_log", "is_liquid", "is_liquid INTEGER DEFAULT 0")
         add_column("food_log", "ml", "ml INTEGER")
         add_column("food_log", "salt", "salt REAL DEFAULT 0")
+        add_column("food_log", "meal_id", "meal_id INTEGER")
+        add_column("food_log", "is_estimated", "is_estimated INTEGER DEFAULT 0")
+        add_column("food_log", "assumptions", "assumptions TEXT")
 
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_food_log_user_date ON food_log (user_id, date)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_water_log_user_date ON water_log (user_id, date)')
@@ -212,19 +237,23 @@ def create_user(user_id):
         conn.commit()
 
 
-def add_food(user_id, date, dish, calories, protein, fat, carbs, sugar, bad_fat, weight, is_liquid=0, ml=None, salt=0):
+def add_food(user_id, date, dish, calories, protein, fat, carbs, sugar, bad_fat, weight, is_liquid=0, ml=None, salt=0,
+             meal_id=None, is_estimated=0, assumptions=None):
     if not is_liquid:
         weight_value = _num(weight, 100)
     else:
         weight_value = _num(weight, _num(ml, 100))
     with _WRITE_LOCK, _db() as conn:
         conn.execute('''
-            INSERT INTO food_log (user_id, date, dish, calories, protein, fat, carbs, sugar, bad_fat, weight, is_liquid, ml, salt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO food_log (user_id, date, dish, calories, protein, fat, carbs, sugar, bad_fat, weight, is_liquid, ml, salt,
+                                  meal_id, is_estimated, assumptions)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (user_id, date, dish or "без названия", int(round(_num(calories))), _num(protein), _num(fat), _num(carbs),
               _num(sugar), _num(bad_fat), weight_value, int(is_liquid or 0),
-              int(_num(ml)) if ml is not None else None, _num(salt)))
+              int(_num(ml)) if ml is not None else None, _num(salt),
+              meal_id, int(is_estimated or 0), assumptions))
         conn.commit()
+        return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
 
 def get_day_summary(user_id, date):
@@ -283,6 +312,24 @@ def delete_last_food(user_id, date):
         conn.execute('DELETE FROM food_log WHERE id = ?', (row['id'],))
         conn.commit()
         return row['dish'] or "без названия"
+
+
+def link_food_to_meal(food_id: int, meal_id: int) -> None:
+    """Привязывает старую запись без приёма к созданному приёму (для правки)."""
+    with _WRITE_LOCK, _db() as conn:
+        conn.execute('UPDATE food_log SET meal_id = ? WHERE id = ?', (meal_id, food_id))
+        conn.commit()
+
+
+def drop_empty_meals(user_id: int) -> None:
+    """Удаляет приёмы без позиций (после удаления единственного блюда)."""
+    with _WRITE_LOCK, _db() as conn:
+        conn.execute(
+            "DELETE FROM meals WHERE user_id = ? AND id NOT IN "
+            "(SELECT DISTINCT meal_id FROM food_log WHERE meal_id IS NOT NULL)",
+            (user_id,),
+        )
+        conn.commit()
 
 
 def get_last_food(user_id, date):
@@ -402,3 +449,95 @@ def reset_test(user_id):
         conn.execute('UPDATE users SET week = 1, created_at = ?, last_norms_update = ? WHERE user_id = ?',
                      (now_str, now_str, user_id))
         conn.commit()
+
+
+def log_dialogue(user_id: int, dish: str, question: str, answer: str) -> None:
+    """Сохраняет вопрос бота и ответ пользователя, чтобы диалог можно было посмотреть."""
+    try:
+        with _db() as conn:
+            conn.execute(
+                "INSERT INTO dialogue_log (user_id, ts, dish, question, answer) VALUES (?, datetime('now','localtime'), ?, ?, ?)",
+                (user_id, dish or "", question or "", answer or ""),
+            )
+            conn.commit()
+    except Exception:
+        logging.getLogger(__name__).debug("Не удалось записать диалог", exc_info=True)
+
+
+def get_dialogue(user_id: int, limit: int = 50):
+    with _db() as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM dialogue_log WHERE user_id=? ORDER BY id DESC LIMIT ?", (user_id, limit)
+        )]
+
+
+def create_meal(user_id: int, date: str, source_type: str = "text") -> int:
+    with _WRITE_LOCK, _db() as conn:
+        conn.execute(
+            "INSERT INTO meals (user_id, date, source_type, created_at, updated_at) "
+            "VALUES (?, ?, ?, datetime('now','localtime'), datetime('now','localtime'))",
+            (user_id, date, source_type or "text"),
+        )
+        conn.commit()
+        return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def touch_meal(meal_id: int) -> None:
+    with _WRITE_LOCK, _db() as conn:
+        conn.execute("UPDATE meals SET updated_at = datetime('now','localtime') WHERE id = ?", (meal_id,))
+        conn.commit()
+
+
+def get_meal(meal_id: int):
+    with _db() as conn:
+        row = conn.execute("SELECT * FROM meals WHERE id = ?", (meal_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_meal_items(meal_id: int):
+    with _db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM food_log WHERE meal_id = ? ORDER BY id", (meal_id,)
+        )]
+
+
+def get_last_meal(user_id: int, within_minutes: int = 120):
+    """Последний приём пищи, если он обновлялся недавно — к нему можно слать правки."""
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT * FROM meals WHERE user_id = ? "
+            "AND updated_at >= datetime('now','localtime', ?) ORDER BY id DESC LIMIT 1",
+            (user_id, f"-{int(within_minutes)} minutes"),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def replace_meal_items(user_id: int, meal_id: int, date: str, items) -> None:
+    """Полная замена позиций приёма пищи (после правки)."""
+    with _WRITE_LOCK, _db() as conn:
+        conn.execute("DELETE FROM food_log WHERE meal_id = ?", (meal_id,))
+        for it in items:
+            is_liquid = 1 if it.get("is_liquid") else 0
+            weight = _num(it.get("weight"), _num(it.get("ml"), 100))
+            conn.execute(
+                "INSERT INTO food_log (user_id, date, dish, calories, protein, fat, carbs, sugar, bad_fat, "
+                "weight, is_liquid, ml, salt, meal_id, is_estimated, assumptions) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, date, it.get("dish") or "без названия", int(round(_num(it.get("calories")))),
+                 _num(it.get("protein")), _num(it.get("fat")), _num(it.get("carbs")),
+                 _num(it.get("sugar")), _num(it.get("bad_fat")), weight, is_liquid,
+                 int(_num(it.get("ml"))) if it.get("ml") is not None else None,
+                 _num(it.get("salt")), meal_id, int(it.get("is_estimated") or 0), it.get("assumptions")),
+            )
+        conn.execute("UPDATE meals SET updated_at = datetime('now','localtime') WHERE id = ?", (meal_id,))
+        conn.commit()
+
+
+def get_meal_totals(meal_id: int):
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT SUM(calories) cal, SUM(protein) protein, SUM(fat) fat, SUM(carbs) carbs, "
+            "SUM(weight) weight FROM food_log WHERE meal_id = ?", (meal_id,)
+        ).fetchone()
+        return dict(row) if row and row["cal"] is not None else None

@@ -43,6 +43,8 @@ _user_locks: dict[int, asyncio.Lock] = {}
 _help_mode: set[int] = set()
 _help_waiting_answer: set[int] = set()
 _pending_clarification: dict[int, dict] = {}
+_active_meal: dict[int, int] = {}
+_fix_target: dict[int, int] = {}  # user_id -> meal_id последнего приёма
 _pending_week_end: set[int] = set()
 _pending_weekly_weight: set[int] = set()
 _pending_weight: set[int] = set()
@@ -864,7 +866,7 @@ async def _send_day_summary(message: types.Message, user_id: int):
 
     text = (
         f"🐾 <b>Твои итоги дня:</b>\n"
-        f"🔥 Калории: {day_cal} ккал\n"
+        f"🔥 Калории: {day_cal} ккал — {round(day_cal / norms['support_high'] * 100)}% от поддержания\n"
         f"🥩 Белок: {day_prot:g} г\n"
         f"🍞 Жиры: {day_fat:g} г · Углеводы: {day_carb:g} г\n"
         f"💧 Жидкость: {liquid_total} мл\n\n"
@@ -932,9 +934,10 @@ def _day_summary_lines(user_id: int, today_str: str, user: dict) -> str:
     target_cal = norms['loss_high']
     target_prot = norms['protein_high']
     target_water = norms['water_high']
-    return (f"📊 <b>За сегодня:</b> {day_cal} из {norms['loss_low']}–{norms['loss_high']} ккал ({_calc_percent_range(day_cal, norms['loss_low'], norms['loss_high'])}%)\n"
-            f"🥩 Белок: {day_prot} из {target_prot} г ({_calc_percent(day_prot, target_prot)}%)\n"
-            f"💧 Жидкость: {liquid_total} из {target_water} мл ({_calc_percent(liquid_total, target_water)}%)")
+    return (f"📊 <b>За сегодня:</b> {day_cal} ккал из {norms['loss_low']}–{norms['loss_high']}"
+            f" · {round(day_cal / norms['support_high'] * 100)}% от поддержания\n"
+            f"🥩 Белок: {day_prot} из {target_prot} г\n"
+            f"💧 Жидкость: {liquid_total} из {target_water} мл")
 
 
 @dp.callback_query(F.data == "delete_last")
@@ -948,6 +951,10 @@ async def cb_delete_last(callback: CallbackQuery):
         await callback.message.answer("Не нашёл последнюю запись за сегодня.")
         await callback.answer()
         return
+
+    database.drop_empty_meals(user_id)
+    _active_meal.pop(user_id, None)
+    _fix_target.pop(user_id, None)
 
     text = f"🗑 Запись удалена: <b>{_esc(removed)}</b>"
     try:
@@ -1061,25 +1068,37 @@ async def cb_fix_last(callback: CallbackQuery):
     user = database.get_user(user_id)
     today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3))
 
-    removed = database.delete_last_food(user_id, today_str)
+    last = database.get_last_meal(user_id, within_minutes=24 * 60)
+    if not last:
+        # старая запись без приёма — заводим приём и привязываем её
+        lf = database.get_last_food(user_id, today_str)
+        if lf:
+            mid = database.create_meal(user_id, lf.get("date") or today_str, "text")
+            database.link_food_to_meal(lf["id"], mid)
+            last = database.get_meal(mid)
+    if not last:
+        await callback.message.answer("Не нашёл запись за сегодня. Напиши, что записать?")
+        await callback.answer()
+        return
+
+    _fix_target[user_id] = last["id"]
+    _active_meal[user_id] = last["id"]
     _active_menu.pop(user_id, None)
     _pending_menu_mode.pop(user_id, None)
     _pending_water.discard(user_id)
-    # состояние не нужно: старая запись удалена, следующее сообщение — новая запись
     _pending_clarification.pop(user_id, None)
 
-    if removed:
-        try:
-            await callback.message.edit_text(
-                f"✏️ Запись убрана: <b>{_esc(removed)}</b>", reply_markup=None)
-        except Exception:
-            logger.debug("Не удалось отредактировать сообщение при исправлении", exc_info=True)
-        await callback.message.answer(
-            "Напиши заново, что записать? Например: «борщ 250».",
-            reply_markup=_main_menu_keyboard(user) if user else None,
-        )
-    else:
-        await callback.message.answer("Не нашёл запись за сегодня. Напиши, что записать?")
+    items = database.get_meal_items(last["id"])
+    names = ", ".join(i["dish"] for i in items)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(
+        f"✏️ Правим: <b>{_esc(names)}</b>\n"
+        "Напиши, что поменять — например: «это 100 г», «добавь майонез», «убери хлеб».",
+        reply_markup=_main_menu_keyboard(user) if user else None,
+    )
     await callback.answer()
 
 @dp.message(Command("start"))
@@ -1135,6 +1154,10 @@ async def _handle_message_locked(message: types.Message):
     user = database.get_user(user_id)
     text = message.text.strip() if message.text else ""
     text_lower = text.lower()
+    try:
+        logger.info("Сообщение от %s: %r", user_id, text[:300])
+    except Exception:
+        pass
 
     if user is None:
         if text == INVITE_CODE:
@@ -1400,6 +1423,10 @@ def _component_questions(comp: str, ai_questions: list) -> list:
             qs.append(q)
     low = (comp or "").lower().replace("ё", "е")
 
+    # салат не варят и не жарят — вопрос о приготовлении лишний
+    if "салат" in low or any(w in low for w in ("сыр", "свеж", "зелень", "овощ")):
+        qs = [q for q in qs if "приготов" not in q.lower() and "сырое" not in q.lower()]
+
     def has(*words):
         return any(any(w in q.lower() for w in words) for q in qs)
 
@@ -1416,6 +1443,109 @@ def _component_questions(comp: str, ai_questions: list) -> list:
             qs.append("Какой суп — например, борщ, щи, рассольник?")
 
     return qs
+
+
+_PATCH_MARKERS = ("добав", "ещё", "еще", "плюс", "вместо", "это", "на самом деле", "был", "была", "не то", "без ",
+                  "соус", "майонез", "сметан", "ложк", "кокосов", "сахар", "поправ", "исправ", "уточн", "жарен", "варен", "запеч", "гриль", "на пару", "готов")
+
+
+async def _handle_meal_patch(message, user_id, text, today_str, meal_id=None):
+    """Правка к последнему приёму: «добавил сосиску», «400 на кокосовом два сахара»."""
+    meal_id = meal_id or _active_meal.get(user_id)
+    meal = database.get_meal(meal_id) if meal_id else None
+    if not meal:
+        meal = database.get_last_meal(user_id, within_minutes=120)
+    if not meal or meal.get("user_id") != user_id:
+        return False
+    items = database.get_meal_items(meal["id"])
+    if not items:
+        return False
+
+    # «100», «100 г», «это 100 г» для одного блюда — это новый вес, а не новое блюдо
+    num = re.fullmatch(r"\s*(?:это\s+)?(\d{1,4}(?:[.,]\d+)?)\s*(?:г|гр|грамм[а-я]*|мл)?\s*",
+                       text or "", re.IGNORECASE)
+    if num:
+        weight = float(num.group(1).replace(",", "."))
+        if 5 <= weight <= 3000:
+            it = items[0]
+            data = None
+            try:
+                data = await _ai(ai.calculate_nutrition, it["dish"], f"{it['dish']} {weight:g} г")
+            except Exception:
+                logger.debug("Не удалось пересчитать вес", exc_info=True)
+            if data and data.get("calories") is not None:
+                ai_w = float(data.get("weight") or weight)
+                k = (weight / ai_w) if ai_w > 0 else 1
+                new_items = [{
+                    "dish": data.get("dish") or it["dish"], "weight": weight,
+                    "calories": round(data["calories"] * k, 1), "protein": round((data.get("protein") or 0) * k, 1),
+                    "fat": round((data.get("fat") or 0) * k, 1), "carbs": round((data.get("carbs") or 0) * k, 1),
+                    "sugar": round((data.get("sugar") or 0) * k, 1), "bad_fat": data.get("bad_fat") or 0,
+                    "salt": data.get("salt") or 0, "is_liquid": data.get("is_liquid") or 0,
+                    "ml": weight if data.get("is_liquid") else None,
+                }] + [dict(i) for i in items[1:]]
+            else:
+                k = weight / float(it.get("weight") or weight)
+                new_items = [dict(it, weight=weight,
+                                  calories=round((it.get("calories") or 0) * k, 1),
+                                  protein=round((it.get("protein") or 0) * k, 1),
+                                  fat=round((it.get("fat") or 0) * k, 1),
+                                  carbs=round((it.get("carbs") or 0) * k, 1))] + [dict(i) for i in items[1:]]
+            res = {"intent": "patch", "note": f"вес {weight:g} г", "items": new_items}
+        else:
+            await message.answer("Не понял вес. Напиши, например: «это 100 г». 🐾")
+            return True
+    else:
+        try:
+            res = await _ai(ai.parse_meal_patch, items, text)
+        except Exception:
+            logger.debug("Патч не удался", exc_info=True)
+            return False
+    if not res:
+        return False
+    if res.get("intent") == "new_meal":
+        return False
+    if res.get("intent") == "clarify":
+        await message.answer("Не совсем понял, что поправить. Напиши, например: «добавь ложку сметаны».")
+        return True
+
+    for it in res["items"]:
+        it["dish"] = re.sub(r"\s*\([^)]*(?:примерно|порци|стандарт|~)[^)]*\)", "", it.get("dish") or "").strip() or it.get("dish")
+
+    old_by_dish = {(i.get("dish") or "").strip().lower(): i for i in items}
+    for it in res["items"]:
+        old_it = old_by_dish.get((it.get("dish") or "").strip().lower())
+        if not old_it:
+            continue
+        if (it.get("weight") and old_it.get("weight") and abs(it["weight"] - old_it["weight"]) > 0.1
+                and abs((it.get("calories") or 0) - (old_it.get("calories") or 0)) < 0.5):
+            try:
+                data = await _ai(ai.calculate_nutrition, it["dish"], f"{it['dish']} {it['weight']:g} г")
+            except Exception:
+                data = None
+            if data and data.get("calories") is not None:
+                for k in ("calories", "protein", "fat", "carbs", "sugar", "bad_fat", "salt"):
+                    it[k] = data.get(k) or 0
+                it["dish"] = data.get("dish") or it["dish"]
+                it["weight"] = data.get("weight") or it["weight"]
+
+    database.replace_meal_items(user_id, meal["id"], meal["date"], res["items"])
+    _active_meal[user_id] = meal["id"]
+    totals = database.get_meal_totals(meal["id"]) or {}
+    day = database.get_day_summary(user_id, meal["date"]) or {}
+
+    def _item_label(i):
+        w = i.get("weight")
+        unit = "мл" if i.get("is_liquid") else "г"
+        return f"{i['dish']} ({int(w)} {unit})" if w else i["dish"]
+    dish_list = ", ".join(_item_label(i) for i in res["items"])
+    reply = f"Обновил приём: {_esc(dish_list)}\n"
+    reply += f"🔥 {int(totals.get('cal') or 0)} ккал | Б {totals.get('protein') or 0} / Ж {totals.get('fat') or 0} / У {totals.get('carbs') or 0}\n"
+    if res.get("note"):
+        reply += f"{_esc(res['note'])}\n"
+    reply += f"\n📊 За сегодня: {int(day.get('calories') or 0)} ккал"
+    await message.answer(reply, reply_markup=_food_inline_keyboard())
+    return True
 
 
 async def _handle_work(message, user_id, text):
@@ -1693,6 +1823,7 @@ async def _handle_work(message, user_id, text):
         ml = int(match.group())
         database.add_water(user_id, today_str, ml)
         total = database.get_day_liquid(user_id, today_str)
+        logger.info("Вода %s: +%s мл, всего %s", user_id, ml, total)
         await message.answer(f"💧 Записал {ml} мл воды. Всего за день: {total} мл.")
         return
 
@@ -1798,6 +1929,16 @@ async def _handle_work(message, user_id, text):
             await message.answer("Не смог ответить.")
         return
 
+    if user_id in _fix_target:
+        if await _handle_meal_patch(message, user_id, text, today_str, meal_id=_fix_target[user_id]):
+            _fix_target.pop(user_id, None)
+            return
+        looks_like_fix = bool(re.search(r"\d", text or "")) or any(w in text_lower for w in _PATCH_MARKERS)
+        if looks_like_fix:
+            await message.answer("Не понял, что поменять. Напиши одной фразой: «это 100 г», «добавь майонез», «убери хлеб». 🐾")
+            return
+        _fix_target.pop(user_id, None)  # передумал править — обрабатываем как обычное сообщение
+
     if user_id in _pending_clarification:
         if _word_hit(text_lower, _SMALLTALK_WORDS):
             _pending_clarification.pop(user_id, None)
@@ -1809,6 +1950,32 @@ async def _handle_work(message, user_id, text):
 
     service = _service_reply(text_lower)
     if service: await message.answer(service); return
+
+    # короткая правка к последнему приёму — не создаём новый приём
+    _PORTION_ONLY = ("обычная", "обычный", "тарелка", "большая", "маленькая",
+                     "большая порция", "маленькая порция", "небольшая")
+    if (text_lower.strip() in _PORTION_ONLY and _active_meal.get(user_id)
+            and not _pending_clarification.get(user_id)):
+        _m = database.get_meal(_active_meal[user_id])
+        _it = database.get_meal_items(_m["id"]) if _m else []
+        if _it:
+            grams = _portion_answer_to_grams(text, _it[0]["dish"])
+            if await _handle_meal_patch(message, user_id, grams, today_str):
+                return
+
+    _num_only = re.fullmatch(r"\s*(\d{1,4}(?:[.,]\d+)?)\s*(?:г|гр|грамм[а-я]*|мл|миллилитр[а-я]*)?\s*", text or "", re.IGNORECASE)
+    if _num_only and _active_meal.get(user_id):
+        if await _handle_meal_patch(message, user_id, text, today_str):
+            return
+        await message.answer("Понял число, но не понял, что с ним сделать. Напиши: «это 100 г» — поправлю вес последнего блюда. 🐾")
+        return
+
+    if text and (any(w in text_lower for w in _PATCH_MARKERS) or text.strip() in ("0", "-", "?")):
+        if await _handle_meal_patch(message, user_id, text, today_str):
+            return
+        if text.strip() in ("0", "-", "?"):
+            await message.answer("Не понял, что поправить. Напиши одной фразой: «добавь майонез», «это 400 г», «убери хлеб». 🐾")
+            return
 
     VAGUE = ("обычное", "обычный", "обычная", "стандарт", "да", "нет", "не знаю", "как обычно", "без сахара")
     if text_lower in VAGUE:
@@ -1853,54 +2020,67 @@ async def _handle_work(message, user_id, text):
             return
 
     if len(components) > 1:
-        total = {"calories": 0, "protein": 0, "fat": 0, "carbs": 0, "weight": 0, "dish": [], "is_liquid": False, "ml": None, "sugar": 0, "bad_fat": 0, "salt": 0}
+        # составное блюдо текстом: сразу оцениваем каждый компонент типичной порцией,
+        # без цепочки вопросов — поправить можно одной фразой после записи
+        total = {"calories": 0, "protein": 0, "fat": 0, "carbs": 0, "weight": 0, "dish": [],
+                 "is_liquid": False, "ml": None, "sugar": 0, "bad_fat": 0, "salt": 0}
+        notes = []
         for comp in components:
             comp_res = await _ai(ai.get_questions_for_ai, comp)
-            comp_dish = comp_res.get("dish", comp)
-            # вес + один важный вопрос по компоненту, не больше двух
-            comp_q = _component_questions(comp, comp_res.get("questions", []))
-            if comp_q:
-                _pending_clarification[user_id] = {
-                    "original_text": comp,
-                    "dish": comp_dish,
-                    "questions": comp_q,
-                    "answers": [],
-                    "current_index": 0,
-                    "is_fix": False,
-                    "is_component": True,
-                    "remaining_components": components[components.index(comp)+1:],
-                    "accumulated": total
-                }
-                await message.answer(f"Вижу: {_esc(comp_dish)}. {_esc(comp_q[0])}")
-                return
-            else:
-                fd = await _ai(ai.calculate_nutrition, comp_dish, comp)
-                if fd and fd.get('calories') is not None:
-                    _merge_component(total, fd, comp_dish)
+            comp_dish = (comp_res or {}).get("dish") or comp
+            details = f"{comp_dish}, {ai.standard_portion(comp_dish)}"
+            fd = await _ai(ai.calculate_nutrition, comp_dish, details)
+            if fd and fd.get("calories") is not None:
+                _merge_component(total, fd, comp_dish)
+                notes.append(f"{fd.get('dish') or comp_dish} ~{int(fd.get('weight') or 0)} г")
+        if not total["dish"]:
+            await message.answer("Не смог оценить блюдо. Напиши, пожалуйста, по-другому — например: «гречка с гуляшом 400 г». 🐾")
+            return
         total["dish"] = " + ".join(total["dish"])
-        await _save_food_and_reply(message, user_id, total, fallback_dish=total["dish"], today_str=today_str, is_fix=False)
+        total["is_estimated"] = 1
+        total["assumptions"] = "; ".join(notes)[:300]
+        await _save_food_and_reply(message, user_id, total, fallback_dish=total["dish"],
+                                   today_str=today_str, is_fix=False,
+                                   extra_note="Оценил примерно, по типичным порциям. Поправить можно одной фразой: «это 400 г», «без масла».")
         return
 
     if _needs_sugar_question(text):
+        # напитки больше не допрашиваем: берём типичный объём и состав, записываем сразу
         kind = _sugar_kind(text)
-        fields, qs = _drink_fields(text, kind)
-        _pending_clarification[user_id] = {
-            "drink": True,
-            "kind": kind,
-            "dish": text,
-            "original_text": text,
-            "fields": fields,
-            "questions": qs,
-            "answers": [],
-            "current_index": 0,
-            "is_fix": False,
-        }
-        await message.answer(f"Понял: {_esc(text)}. {_esc(qs[0])}")
+        dish = text
+        vol = 250
+        mv = re.search(r"(\d+(?:[.,]\d+)?)\s*(мл|л|литр\w*)?", (text or "").lower().replace("ё", "е"))
+        if mv:
+            n = float(mv.group(1).replace(",", "."))
+            unit = (mv.group(2) or "")
+            if unit.startswith("л") or (not unit and n <= 5):
+                vol = int(round(n * 1000))
+            else:
+                vol = int(round(n))
+            if not (30 <= vol <= 3000):
+                vol = 250
+        if ai._coffee_with_milk(text):
+            food_data = _coffee_milk_nutrition(text, vol)
+            note = "Оценил по типичному объёму и молоку 2,5%. Поправить можно одной фразой: «400 на кокосовом», «без сахара»."
+        else:
+            hint = f"{dish}, {vol} мл"
+            low_d = (dish or "").lower().replace("ё", "е")
+            if kind == "sweet" and "zero" not in low_d and "зеро" not in low_d and "без сахар" not in low_d:
+                hint += ", обычная, с сахаром"
+            food_data = await _ai(ai.calculate_nutrition, dish, hint)
+            note = "Оценил по типичному объёму. Поправить можно одной фразой: «это 400 мл», «с сахаром»."
+        if not food_data or food_data.get("calories") is None:
+            await message.answer("Не смог посчитать напиток. Напиши объём, например: «чай 300 мл». 🐾")
+            return
+        food_data["is_liquid"] = 1
+        food_data["ml"] = int(food_data.get("weight") or vol)
+        await _save_food_and_reply(message, user_id, food_data, fallback_dish=dish,
+                                   today_str=today_str, is_fix=False, extra_note=note)
         return
 
     quick = _quick_details(text)
     if quick:
-        food_data = await _ai(ai.calculate_nutrition, text, quick)
+        food_data = await _ai(ai.calculate_nutrition, text, f"{text}, {quick}")
         if food_data and food_data.get('calories') is not None:
             await _save_food_and_reply(message, user_id, food_data, fallback_dish=text,
                                        today_str=today_str, is_fix=False)
@@ -1918,6 +2098,37 @@ async def _handle_work(message, user_id, text):
             await message.answer("Не смог посчитать. Попробуй написать вес (например 200 г).")
         return
 
+    # штучное блюдо без веса (пирожок, беляш, сырник) — вес известен по справочнику, не спрашиваем
+    if any(w in text_lower for w in _PIECE_WORDS) and not re.search(r"\d", text):
+        piece_data = await _ai(ai.calculate_nutrition, dish, f"{dish}, {ai.standard_portion(dish)}")
+        if piece_data and piece_data.get("calories") is not None:
+            await _save_food_and_reply(message, user_id, piece_data, fallback_dish=dish,
+                                       today_str=database._get_user_date(
+                                           user_id, (database.get_user(user_id).get('utc_offset') or 3)),
+                                       is_fix=False,
+                                       extra_note="Взял обычный размер. Если он другой — напиши, например: «это 120 г».")
+            return
+
+    # размер назван словами («беляш небольшой») — считаем сразу, без вопроса про граммы
+    if any(w in text_lower for w in _SIZE_WORDS) and not re.search(r"\d", text):
+        portion = ai.standard_portion(dish)
+        m_w = re.search(r"(\d+)", portion)
+        base_w = int(m_w.group(1)) if m_w else 250
+        if any(w in text_lower for w in ("небольш", "маленьк", "мини")):
+            size_w = max(30, int(round(base_w * 0.7)))
+        elif any(w in text_lower for w in ("больш", "огромн")):
+            size_w = int(round(base_w * 1.4))
+        else:
+            size_w = base_w
+        food_data = await _ai(ai.calculate_nutrition, dish, f"{dish}, {size_w} г")
+        if food_data and food_data.get('calories') is not None:
+            await _save_food_and_reply(message, user_id, food_data, fallback_dish=dish,
+                                       today_str=database._get_user_date(
+                                           user_id, (database.get_user(user_id).get('utc_offset') or 3)),
+                                       is_fix=False,
+                                       extra_note="Взял размер по вашему описанию. Поправить можно одной фразой: «это 120 г».")
+            return
+
     _pending_clarification[user_id] = {
         "original_text": text,
         "dish": dish,
@@ -1929,6 +2140,12 @@ async def _handle_work(message, user_id, text):
 
     await message.answer(f"Понял: {_esc(dish)}. {_esc(questions[0])}")
 
+_SIZE_WORDS = ("небольш", "маленьк", "мини", "больш", "огромн", "средн")
+_PIECE_WORDS = ("беляш", "пирожок", "чебурек", "самса", "манты", "хинкали", "долма",
+                "голубец", "сырник", "баурсак", "эчпочмак", "фалафель", "спринг ролл",
+                "димсам", "суши", "ролл", "эклер", "конфета", "блин", "пельмень",
+                "сосиска", "яйцо", "котлета", "тост", "ломоть", "хлеб", "лаваш", "брускетта")
+
 _ANSWER_HINTS = (
     "процент", "ложк", "кубик", "стакан", "пару", "жарен", "варён", "варен",
     "готов", "грил", "запеч", "тушён", "тушен", "копч", "без ", "с молоком",
@@ -1936,6 +2153,36 @@ _ANSWER_HINTS = (
     "топлен", "растительн", "сливочн", "оливков", "подсолнечн", "майонез",
     "сметан", "заправк", "соус", "с маслом", "три и два", "два с половиной",
 )
+
+
+_QUANTITY_Q = ("грамм", "вес", "сколько", "порци", "объ", "мл", "жирност")
+
+
+_DRESSING_WORDS = ("майонез", "сметан", "масл", "соус", "кетчуп", "заправк")
+
+
+def _replacement_text(text: str) -> str:
+    """«Майонез 5» для заправки — это 5 грамм, а не 5 процентов."""
+    t = (text or "").strip()
+    m = re.fullmatch(r"(.+?)\s+(\d{1,3})", t)
+    if m and any(w in m.group(1).lower() for w in _DRESSING_WORDS):
+        return f"{m.group(1)} {m.group(2)} г"
+    return t
+
+
+def _looks_like_replacement(text: str, question: str) -> bool:
+    """Ответ на вопрос о весе может быть другим продуктом: «Майонез 5», «Салат из редьки»."""
+    t = (text or "").strip().lower().replace("ё", "е")
+    q = (question or "").lower()
+    if not t or not q or not any(w in q for w in _QUANTITY_Q):
+        return False
+    if re.fullmatch(r"[\d\s.,]+\s*(г|гр|грамм\w*|мл|л|литр\w*|шт\w*|штук\w*|ложк\w*|стакан\w*|кубик\w*)?", t):
+        return False
+    if any(w in t for w in ("не знаю", "незнаю", "как обычно", "на глаз", "стандарт", "небольш", "маленьк", "больш")):
+        return False
+    if re.search(r"\d", t) and re.search(r"[а-яё]{3,}", t):
+        return True
+    return len(t.split()) >= 2 and not any(h in t for h in _ANSWER_HINTS)
 
 
 def _looks_like_new_dish(text: str, pending: dict) -> bool:
@@ -1962,9 +2209,110 @@ def _looks_like_new_dish(text: str, pending: dict) -> bool:
     return len(t.split()) >= 3
 
 
+async def _continue_components(message, user_id, remaining, acc, today_str):
+    """Дочитывает остальные компоненты тарелки: спрашивает или считает сразу."""
+    while remaining:
+        next_comp = remaining[0]
+        next_res = await _ai(ai.get_questions_for_ai, next_comp)
+        next_dish = next_res.get("dish", next_comp)
+        next_q = _component_questions(next_comp, next_res.get("questions", []))
+        if next_q:
+            _pending_clarification[user_id] = {
+                "original_text": next_comp,
+                "dish": next_dish,
+                "questions": next_q,
+                "answers": [],
+                "current_index": 0,
+                "is_fix": False,
+                "is_component": True,
+                "remaining_components": remaining[1:],
+                "accumulated": acc,
+            }
+            await message.answer(f"Вижу: {_esc(next_dish)}. {_esc(next_q[0])}")
+            return
+        fd = await _ai(ai.calculate_nutrition, next_dish, next_comp)
+        if fd and fd.get("calories") is not None:
+            _merge_component(acc, fd, next_dish)
+        remaining = remaining[1:]
+    acc["dish"] = " + ".join(acc.get("dish", []))
+    await _save_food_and_reply(message, user_id, acc, fallback_dish=acc["dish"], today_str=today_str, is_fix=False)
+
+
+def _portion_answer_to_grams(answer: str, dish: str) -> str:
+    """«обычная / тарелка / большая» → конкретные граммы, чтобы ИИ не гадал."""
+    low = (answer or "").lower().replace("ё", "е")
+    if not any(w in low for w in ("порци", "обычн", "тарелк", "больш", "маленьк", "небольш", "стандарт")):
+        return answer
+    m = re.search(r"(\d+)", ai.standard_portion(dish))
+    base = int(m.group(1)) if m else 300
+    if "маленьк" in low or "небольш" in low:
+        w = base * 0.7
+    elif "больш" in low:
+        w = base * 1.4
+    elif "тарелк" in low:
+        w = max(300, base * 1.2)
+    else:
+        w = base
+    return f"{int(round(w))} г"
+
+
 async def _handle_clarification_answer(message, user_id, text, today_str):
     pending = _pending_clarification.get(user_id)
     if not pending: return
+
+    low = (text or "").lower()
+    if text and any(w in low for w in _PATCH_MARKERS):
+        _pending_clarification.pop(user_id, None)
+        if await _handle_meal_patch(message, user_id, text, today_str):
+            return
+
+    # журнал диалога: вопрос, который висел, и ответ пользователя
+    try:
+        qs = pending.get("questions") or []
+        idx = pending.get("current_index", 0)
+        if pending.get("photo_confirm"):
+            q = f"Вижу: {pending.get('ask_text') or pending.get('original_text') or ''}. Верно?"
+        elif qs and 0 <= idx < len(qs):
+            q = qs[idx]
+        else:
+            q = ""
+        database.log_dialogue(user_id, pending.get("dish", ""), q, text)
+    except Exception:
+        logger.debug("Не удалось записать диалог", exc_info=True)
+
+    # Ответ оказался не цифрой, а другим продуктом — меняем блюдо, а не спрашиваем про старое
+    if not pending.get("photo_confirm") and not pending.get("precomputed") and not pending.get("drink"):
+        _qs = pending.get("questions") or []
+        _idx = pending.get("current_index", 0)
+        _cur_q = _qs[_idx] if 0 <= _idx < len(_qs) else ""
+        if _looks_like_replacement(text, _cur_q):
+            new_text = _replacement_text(text)
+            res = await _ai(ai.get_questions_for_ai, new_text)
+            new_dish = res.get("dish") or new_text
+            if pending.get("is_component"):
+                new_qs = _component_questions(new_text, res.get("questions", []))
+            else:
+                new_qs = ai.ensure_questions(new_text, res.get("questions", []))
+            pending.update({"original_text": new_text, "dish": new_dish,
+                            "questions": new_qs, "answers": [], "current_index": 0})
+            if new_qs:
+                _pending_clarification[user_id] = pending
+                await message.answer(f"Понял: {_esc(new_dish)}. {_esc(new_qs[0])}")
+                return
+            food_data = await _ai(ai.calculate_nutrition, new_dish, new_text)
+            if food_data and food_data.get("calories") is not None:
+                if pending.get("is_component"):
+                    acc = pending.get("accumulated", {})
+                    _merge_component(acc, food_data, new_dish)
+                    _pending_clarification.pop(user_id, None)
+                    await _continue_components(message, user_id, pending.get("remaining_components", []), acc, today_str)
+                else:
+                    _pending_clarification.pop(user_id, None)
+                    await _save_food_and_reply(message, user_id, food_data, fallback_dish=new_dish, today_str=today_str, is_fix=False)
+            else:
+                _pending_clarification.pop(user_id, None)
+                await message.answer("Не смог посчитать. Напиши вес, например 200 г.")
+            return
 
     # Пока висит вопрос, человек может просто написать следующее блюдо.
     # Не склеиваем его с прошлым: прошлое закрываем средним, новое считаем отдельно.
@@ -2172,17 +2520,25 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
     if pending.get("sugar") and answer.lower().strip() in ("нет", "без", "ничего", "просто", "неа"):
         answer = "без сахара"
 
-    if any(w in answer.lower() for w in ("не знаю", "незнаю", "как обычно", "на глаз")):
+    if any(w in answer.lower() for w in _SIZE_WORDS) or answer.lower().strip() in ("обычная", "обычное", "обычный", "тарелка", "порция"):
+        answer = _portion_answer_to_grams(answer, pending.get("dish") or "")
+    elif any(w in answer.lower() for w in ("не знаю", "незнаю", "как обычно", "на глаз")):
         answer = "стандарт"
 
     pending["answers"].append(answer)
     pending["current_index"] += 1
 
     if pending["current_index"] < len(pending["questions"]):
-        q = pending["questions"][pending["current_index"]]
-        _pending_clarification[user_id] = pending
-        await message.answer(f"Понял. {_esc(q)}")
-        return
+        if not pending.get("drink") and not pending.get("is_component"):
+            # режим «оценка сразу»: один ответ — и считаем, остальное берём по умолчанию
+            missing = len(pending["questions"]) - len(pending["answers"])
+            pending["answers"].extend(["стандарт"] * max(0, missing))
+            pending["current_index"] = len(pending["answers"])
+        else:
+            q = pending["questions"][pending["current_index"]]
+            _pending_clarification[user_id] = pending
+            await message.answer(f"Понял. {_esc(q)}")
+            return
 
     if pending.get("is_component"):
         dish = pending["dish"]
@@ -2200,31 +2556,7 @@ async def _handle_clarification_answer(message, user_id, text, today_str):
         _merge_component(acc, food_data, dish)
         remaining = pending.get("remaining_components", [])
         _pending_clarification.pop(user_id, None)
-        if remaining:
-            next_comp = remaining[0]
-            next_res = await _ai(ai.get_questions_for_ai, next_comp)
-            next_dish = next_res.get("dish", next_comp)
-            next_q = _component_questions(next_comp, next_res.get("questions", []))
-            if next_q:
-                _pending_clarification[user_id] = {
-                    "original_text": next_comp,
-                    "dish": next_dish,
-                    "questions": next_q,
-                    "answers": [],
-                    "current_index": 0,
-                    "is_fix": False,
-                    "is_component": True,
-                    "remaining_components": remaining[1:],
-                    "accumulated": acc
-                }
-                await message.answer(f"Вижу: {_esc(next_dish)}. {_esc(next_q[0])}")
-                return
-            else:
-                fd = await _ai(ai.calculate_nutrition, next_dish, next_comp)
-                if fd and fd.get('calories') is not None:
-                    _merge_component(acc, fd, next_dish)
-        acc["dish"] = " + ".join(acc.get("dish", []))
-        await _save_food_and_reply(message, user_id, acc, fallback_dish=acc["dish"], today_str=today_str, is_fix=False)
+        await _continue_components(message, user_id, remaining, acc, today_str)
         return
 
     await _finalize_simple_pending(message, user_id, pending, today_str)
@@ -2326,25 +2658,110 @@ async def _handle_photo(message, user_id, caption=None):
             await message.answer("Вижу еду, но пока учусь её называть… Запиши, пожалуйста, что это — например: борщ 300 г. 💚")
         return
 
-    # Уверенно увидел: сначала спрашиваем, верно ли название. Цифры — только после «да».
-    _pending_clarification[user_id] = {
-        "photo_confirm": True,
-        "original_text": desc,
-        "ask_text": name,
-        "dish": name,
-        "is_compound": bool(photo_result.get("is_compound")),
-        "is_drink": is_drink,
-        "questions": [],
-        "answers": [],
-        "current_index": 0,
-        "is_fix": False,
-    }
-    await message.answer(
-        f"Вижу: {_esc(name)}.\n\nВерно?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="✅ Да, верно", callback_data="photo_yes"),
-            InlineKeyboardButton(text="❌ Нет, не то", callback_data="photo_no"),
-        ]]))
+    # Этикетка: КБЖУ уже написано на упаковке — спрашиваем только вес
+    label = ai.parse_label(desc)
+    if label and label.get("kcal") and label.get("weight"):
+        food_data = ai.calculate_from_label(name, label, label["weight"])
+        await _save_food_and_reply(message, user_id, food_data, fallback_dish=name,
+                                   today_str=database._get_user_date(
+                                       user_id, (database.get_user(user_id).get('utc_offset') or 3)),
+                                   is_fix=False, extra_note="Считал по этикетке.")
+        return
+    if label and label.get("kcal"):
+        _pending_clarification[user_id] = {
+            "original_text": desc,
+            "dish": name,
+            "ask_text": name,
+            "label": label,
+            "questions": ["Сколько грамм продукта?"],
+            "answers": [],
+            "current_index": 0,
+            "is_fix": False,
+        }
+        await message.answer(f"Вижу этикетку: {_esc(name)}. Сколько грамм продукта?")
+        return
+
+    # Оцениваем сразу, без допроса: описание, примерный вес, расчёт, возможность правки
+    await _estimate_photo_meal(message, user_id, desc, name, is_drink,
+                               bool(photo_result.get("is_compound")))
+
+async def _estimate_photo_meal(message, user_id, desc, name, is_drink, is_compound):
+    """Фото: сразу считаем по типичным порциям, без вопросов. Правка — одной фразой."""
+    user = database.get_user(user_id)
+    today_str = database._get_user_date(user_id, (user.get('utc_offset') or 3) if user else 3)
+    await message.answer(f"Вижу: {_esc(name)}. Прикидываю порции...")
+
+    try:
+        if is_compound:
+            comps = await _ai(ai.split_components, desc)
+        else:
+            comps = [name or desc]
+    except Exception:
+        logger.debug("Не удалось разбить фото на компоненты", exc_info=True)
+        comps = [name or desc]
+    comps = [c for c in comps if c] or [desc or name]
+
+    acc = {"dish": [], "calories": 0, "protein": 0, "fat": 0, "carbs": 0,
+           "sugar": 0, "bad_fat": 0, "weight": 0, "salt": 0}
+    notes = []
+    for comp in comps:
+        portion = ai.standard_portion(comp)
+        details = f"{comp}, {portion}"
+        try:
+            data = await _ai(ai.calculate_nutrition, comp, details)
+        except Exception:
+            logger.debug("Не удалось посчитать компонент %s", comp, exc_info=True)
+            continue
+        if not data or data.get("calories") is None:
+            continue
+        _merge_component(acc, data, data.get("dish") or comp)
+        notes.append(f"{data.get('dish') or comp} ~{int(data.get('weight') or 0)} г")
+
+    if not acc["dish"]:
+        await message.answer("Не смог оценить фото. Напиши, пожалуйста, что это — например: «борщ 300 г». 🐾")
+        return
+
+    acc["dish"] = " + ".join(acc["dish"])
+    acc["is_liquid"] = 1 if is_drink else 0
+    acc["ml"] = int(acc.get("weight") or 0) if is_drink else None
+    if is_drink:
+        acc["weight"] = acc["ml"]
+    acc["is_estimated"] = 1
+    acc["source_type"] = "photo"
+    acc["assumptions"] = "; ".join(notes)[:300]
+    await _save_food_and_reply(
+        message, user_id, acc, fallback_dish=name or desc, today_str=today_str,
+        is_fix=False,
+        extra_note="Оценка по фото, вес примерно. Если что-то не так — напиши одной фразой: «добавь майонез», «это картофель бэби», «400 г».",
+    )
+
+
+def _bar(pct: int, width: int = 12) -> str:
+    filled = max(0, min(width, int(round(width * min(pct, 100) / 100))))
+    return "▓" * filled + "░" * (width - filled)
+
+
+def _day_food_block(day_cal, day_prot, day_fat, day_carb, liquid_total, norms) -> str:
+    """Сводка дня в стиле «съедено / норма, процент, остаток»."""
+    target = norms.get('loss_high') or norms.get('support_high') or 2000
+    low = norms.get('loss_low') or target
+    prot_t = norms.get('protein_high') or 100
+    fat_t = max(1, round(target * 0.30 / 9))
+    carb_t = max(1, round(target * 0.45 / 4))
+    water_t = norms.get('water_high') or 2000
+    pct = int(round(day_cal / target * 100)) if target else 0
+    left = target - day_cal
+    tail = f"осталось {left}" if left >= 0 else f"перебор {abs(left)}"
+    return (
+        "🗓 <b>Сегодня:</b>\n"
+        f"🔥 Калории: {int(day_cal)} из {low}–{target} ккал\n"
+        f"{_bar(pct)} {pct}% · {tail}\n"
+        f"🥩 Белки: {day_prot:g} / {prot_t} г\n"
+        f"🧈 Жиры: {day_fat:g} / {fat_t} г\n"
+        f"🍞 Углеводы: {day_carb:g} / {carb_t} г\n"
+        f"💧 Жидкость: {liquid_total} / {water_t} мл"
+    )
+
 
 async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today_str, is_fix=False, extra_note=""):
     cal = food_data.get('calories', 0) or 0
@@ -2353,6 +2770,8 @@ async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today
     carb = food_data.get('carbs', 0) or 0
     weight = food_data.get('weight') or 100
     dish_name = food_data.get('dish') or fallback_dish
+    if dish_name:
+        dish_name = re.sub(r"\s*\([^)]*(?:примерно|порци|стандарт|~)[^)]*\)", "", dish_name, flags=re.IGNORECASE).strip()
     if dish_name and "%" in dish_name:
         # «Кефир 2,5% (жирность не указана)» — убираем противоречие
         dish_name = re.sub(r"\s*\(жирность не указана\)", "", dish_name, flags=re.IGNORECASE)
@@ -2373,11 +2792,16 @@ async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today
                 is_liquid=is_liquid, ml=ml, salt=salt
             )
         else:
+            meal_id = database.create_meal(user_id, today_str, food_data.get("source_type") or "text")
             database.add_food(
                 user_id, today_str, dish_name, cal, prot, fat, carb,
                 food_data.get('sugar', 0), food_data.get('bad_fat', 0), weight,
-                is_liquid=is_liquid, ml=ml, salt=salt
+                is_liquid=is_liquid, ml=ml, salt=salt,
+                meal_id=meal_id,
+                is_estimated=1 if food_data.get("is_estimated") else 0,
+                assumptions=food_data.get("assumptions") or "",
             )
+            _active_meal[user_id] = meal_id
     except Exception:
         logger.exception("Ошибка сохранения еды (is_fix=%s)", is_fix)
         await message.answer("Не смог сохранить. Попробуй ещё раз.")
@@ -2394,26 +2818,14 @@ async def _save_food_and_reply(message, user_id, food_data, fallback_dish, today
     day_carb = summary['carbs'] if summary else 0
 
     action_word = "исправил" if is_fix else "записал"
-    # если объём/вес уже есть в названии — не дублируем
     unit = "мл" if is_liquid else "г"
-    weight_note = "" if (weight and str(int(weight)) in str(dish_name)) else f" ({weight} {unit})"
-    reply_text = f"Отлично, {action_word}: {_esc(dish_name)}{weight_note}\n"
-    reply_text += f"🔥 {cal} ккал | Б {prot} / Ж {fat} / У {carb}\n\n"
-
+    weight_note = "" if (weight and str(int(weight)) in str(dish_name)) else f" · {weight} {unit}"
+    reply_text = f"🍽 <b>{_esc(dish_name)}</b>{weight_note}\n"
+    reply_text += f"┌ 🔥 {cal} ккал\n"
+    reply_text += f"└ 🥩 Б {prot:g} г · 🧈 Ж {fat:g} г · 🍞 У {carb:g} г\n\n"
+    reply_text += _day_food_block(day_cal, day_prot, day_fat, day_carb, liquid_total, norms)
     if user.get('week', 1) == 1:
-        reply_text += f"📊 <b>За сегодня:</b> {day_cal} ккал | Б {day_prot} / Ж {day_fat} / У {day_carb}\n"
-        reply_text += f"💧 Жидкость: {liquid_total} мл"
-    else:
-        target_prot = norms['protein_high']
-        target_water = norms['water_high']
-
-        p_cal = _calc_percent_range(day_cal, norms['loss_low'], norms['loss_high'])
-        p_prot = _calc_percent(day_prot, target_prot)
-        p_water = _calc_percent(liquid_total, target_water)
-
-        reply_text += f"📊 <b>За сегодня:</b> {day_cal} из {norms['loss_low']}–{norms['loss_high']} ккал ({p_cal}%)\n"
-        reply_text += f"🥩 Белок: {day_prot} из {target_prot} г ({p_prot}%)\n"
-        reply_text += f"💧 Жидкость: {liquid_total} из {target_water} мл ({p_water}%)"
+        pass
 
     if "(среднее)" in dish_name or "(средняя" in dish_name or "стандарт" in dish_name.lower():
          reply_text += "\n\n<i>Взял средний показатель.</i>"
